@@ -1,6 +1,6 @@
 # Clickable Timestamp Recorder
 
-![Clickable Timestamp Recorder](Clickable-Timestamp-Recorder-App-Image.png)
+![Clickable Timestamp Recorder](assets/app-screenshot.png)
 
 A Windows-first desktop app that connects to OBS, starts its timer with OBS recording (main output or Aitum Vertical), and attaches microphone recordings to clickable timestamps.
 
