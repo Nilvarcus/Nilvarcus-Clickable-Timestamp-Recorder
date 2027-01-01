@@ -18,7 +18,7 @@ The project name is displayed in Markdown as entered. Invalid Windows path chara
 
 Each OBS recording start opens a numbered segment inside the project. Segments are named after the recording file OBS reports over WebSocket (for example `[21-08][14-55-19]` from `[21-08][14-55-19].mp4`); when the name is not known yet, the segment falls back to `Recording N`. Timestamps carry their segment number and a per-segment index, so numbering restarts at 001 for every recording. Timestamps created before any recording (or migrated from older session files) are ungrouped and shown under "Earlier timestamps".
 
-A segment header falls back to `Recording N` when the app joins an already-running recording; it is renamed to the real file name when that recording stops. Each segment also keeps the absolute OBS video path once OBS reports one (`RecordingInfo.path`, filled by the start event and confirmed by the stop event); timer-only segments opened from the in-app ▶/■ toggle never get one.
+A segment header falls back to `Recording N` when the app joins an already-running recording; it is renamed to the real file name when that recording stops. Each segment also keeps the absolute OBS video path once OBS reports one (`RecordingInfo.path`, filled by the start event and confirmed by the stop event); timer-only segments opened from the in-app ▶/■ toggle never get one. In the Markdown log a segment with a stored video path is headed by that video's file name instead of the OBS stem (see below).
 
 ## Markdown log
 
@@ -52,27 +52,19 @@ Labels and tags appear as a suffix. The label is quoted; tags are rendered as `#
 - 003 [00:21:40](R01-003_00-21-40.wav) — pending
 ```
 
-When a segment's recording video path is known, its header gets a `Footage:` link directly below it (the same line shape replay entries use), so the main recording is clickable outside the app too:
+When a segment's recording video path is known, its `###` header is the video's file name, so each group of timestamps is headed by the clip it came from:
 
 ```markdown
-### [21-08][14-55-19]
-
-- Footage: [[21-08][14-55-19].mp4](file:///E:/Videos/%5B21-08%5D%5B14-55-19%5D.mp4)
+### [21-08][14-55-19].mp4
 
 - 001 [00:12:34](R01-001_00-12-34.wav) — completed, 4.2s
 ```
 
-Segments without a stored path render exactly as before — plain header, no Footage line.
+Segments without a stored path (in-app ▶/■ timer sessions, older projects) keep their plain header — `### [21-08][14-55-19]`, or `### Recording N` when no OBS name is known.
 
-Each timestamp (any state — pending included: the moment exists whether or not a note was recorded for it) in a segment with a known video path also gets its own indented Footage line linking the segment video **at the entry's in-video offset** as a `#t=` media fragment:
+The log deliberately contains **no video links**: `file:///` targets are not opened by Markdown viewers (Obsidian ignores them), so the segment's file name is the only video reference written. The in-app **📼** / **⏩** / **🎬** buttons remain the way to open footage. No per-timestamp `#t=` moment lines are written either.
 
-```markdown
-- 001 [00:12:34](R01-001_00-12-34.wav) — completed, 4.2s
-  - ![[R01-001_00-12-34.jpg]]
-  - Footage: [[21-08][14-55-19].mp4](file:///E:/Videos/%5B21-08%5D%5B14-55-19%5D.mp4#t=754)
-```
-
-The fragment is best-effort: players/handlers that honor media fragments (VLC, browsers) jump straight to the moment; others simply open the video from the start, which is never worse than before. Replay entries keep their existing fragment-less `Footage:` line — the clip itself is the moment, and the in-clip offset from its save to the marked point depends on the replay-buffer length, which the app never learns. Offsets are exact for segments started by an OBS event; when the app connects to (or an OBS recording joins) an already-rolling session, the video's own start inside the segment is unknowable and offsets are nearest-to-start approximations — see `video_start_elapsed` below for the one exception the app can handle exactly.
+Stored video paths are absolute. When a recording or replay video is moved, clicking its **📼**/**⏩**/**🎬** opener in the app opens a file picker and the pick replaces the stale path in `session.json`; the log is regenerated on the next save, so that segment's header then shows the new file name. One pick also rewrites the other segment/replay paths whose file name is found in the picked file's folder; paths that still resolve are never touched. The session format does not change — only the stored path value is updated.
 
 Ungrouped entries keep the legacy line form without a number prefix:
 
@@ -82,18 +74,17 @@ Ungrouped entries keep the legacy line form without a number prefix:
 - 00:30:10 — pending
 ```
 
-Replay entries (automatic OBS replay-buffer saves) sit inline between timestamps in the same segment numbering and carry the replay file's name, its state, and an absolute `file:///` link to the video:
+Replay entries (automatic OBS replay-buffer saves) sit inline between timestamps in the same segment numbering and carry the replay file's name (without extension) and its state:
 
 ```markdown
-### [21-08][17-40-00]
+### [21-08][17-40-00].mp4
 
 - 001 00:02:10 — pending — "Setup"
 - 002 00:04:15 — 🎬 Replay: replay- [21-08][17-44-10], pending
-  - Footage: [replay- [21-08][17-44-10].mp4](file:///E:/Videos/replay-%20%5B21-08%5D%5B17-44-10%5D.mp4)
 - 003 [00:06:20](R01-003_00-06-20.wav) — completed, 6.1s — "Nice play" #kill
 ```
 
-After a mic note is recorded on a replay entry, the elapsed time links to the WAV like any other entry. The `Footage` line always points at the OBS-saved replay video where it lives on disk (percent-encoded so spaces and brackets stay valid Markdown).
+After a mic note is recorded on a replay entry, the elapsed time links to the WAV like any other entry. No per-replay video link line is written; the clip's name in the row is its only reference in the log.
 
 Errors include an indented error detail below the timestamp (below the screenshot line when one exists). The app itself never transcribes; transcripts are written only by the optional offline script `scripts/transcribe_timestamps.py`. When present, they appear as an indented fenced block below the screenshot/error lines (no label, to save tokens):
 

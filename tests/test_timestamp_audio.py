@@ -2,7 +2,6 @@ import json
 import math
 import os
 import struct
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -34,7 +33,6 @@ from timestamp_audio import (
     clean_label,
     clean_tags,
     detect_footage_players,
-    footage_fragment_value,
     footage_offset_seconds,
     footage_seek_value,
     format_elapsed,
@@ -45,7 +43,6 @@ from timestamp_audio import (
     read_project_stats,
     remove_recent_project,
     replay_display_name,
-    replay_file_uri,
     rms_int16,
     sanitize_project_name,
     sanitize_playback_settings,
@@ -717,7 +714,7 @@ class RecordingSegmentTests(unittest.TestCase):
                 "E:/rec/[21-08][10-00-00].mp4",
             )
 
-    def test_markdown_footage_link_only_when_segment_has_path(self):
+    def test_markdown_section_header_names_video_when_path_known(self):
         with tempfile.TemporaryDirectory() as folder:
             session = self._session(folder)
             session.start_timer("[21-08][10-00-00]")
@@ -732,24 +729,27 @@ class RecordingSegmentTests(unittest.TestCase):
             with open(os.path.join(folder, "My Project.md"), encoding="utf-8") as handle:
                 markdown = handle.read()
 
-            header_at = markdown.index("### [21-08][10-00-00]")
-            footage_at = markdown.index(
-                "- Footage: [[21-08][10-00-00].mp4](file:///", header_at
-            )
+            # The segment that knows its video is headed by the file name;
+            # the entry rows follow it directly (no link line in between).
+            header_at = markdown.index("### [21-08][10-00-00].mp4")
             entry_at = markdown.index(f"{linked.recording_index:03d}", header_at)
-            self.assertLess(header_at, footage_at)
-            self.assertLess(footage_at, entry_at)
-            # The second segment has no path: no Footage line under it.
-            second_header_at = markdown.index("### [21-08][11-00-00]")
-            second_section = markdown[second_header_at:]
-            self.assertNotIn("Footage:", second_section)
+            self.assertLess(header_at, entry_at)
+            self.assertNotIn("Footage", markdown)
+            # The second segment has no stored path: plain segment header.
+            second_section = markdown[markdown.index("### [21-08][11-00-00]"):]
             self.assertIn(f"{plain.recording_index:03d}", second_section)
 
-    def test_markdown_entry_footage_respects_video_start(self):
+    def test_markdown_never_writes_video_links(self):
+        """No Footage lines, file:/// URIs, or #t= fragments in the log."""
         with tempfile.TemporaryDirectory() as folder:
             session = self._session(folder)
+            session.create_timestamp(10)  # ungrouped: before any recording
             session.start_timer("[21-08][10-00-00]")
-            entry = session.create_timestamp(120)
+            session.create_timestamp(20)  # pending entry in a pathed segment
+            session.create_replay_entry("E:/Vids/replay.mp4")
+            session.stop_timer()
+            session.start_timer("[21-08][11-00-00]")
+            session.create_timestamp(30)  # segment without a path
             session.stop_timer()
             session.set_recording_path(1, "E:/rec/[21-08][10-00-00].mp4")
             session.set_recording_video_start(1, 45.0)
@@ -757,80 +757,202 @@ class RecordingSegmentTests(unittest.TestCase):
 
             with open(os.path.join(folder, "My Project.md"), encoding="utf-8") as handle:
                 markdown = handle.read()
-            uri = replay_file_uri("E:/rec/[21-08][10-00-00].mp4")
-            self.assertIn(f"({uri}#t=75)", markdown)
 
-    def test_markdown_entry_footage_absent_cases_stay_clean(self):
-        """No path → no per-entry line; ungrouped → none; replays keep their own."""
+            self.assertNotIn("Footage", markdown)
+            self.assertNotIn("file:///", markdown)
+            self.assertNotIn("#t=", markdown)
+            # The pathed segment is named by its video; the replay row keeps
+            # the clip name in the timestamp text itself.
+            self.assertIn("### [21-08][10-00-00].mp4", markdown)
+            self.assertIn("### [21-08][11-00-00]", markdown)
+            self.assertIn("🎬 Replay: replay, pending", markdown)
+
+    def test_markdown_header_falls_back_without_path_or_basename(self):
         with tempfile.TemporaryDirectory() as folder:
             session = self._session(folder)
-            session.create_timestamp(10)  # ungrouped: before any recording
             session.start_timer("[21-08][10-00-00]")
-            pending = session.create_timestamp(20)
-            replay = session.create_replay_entry("E:/Vids/replay.mp4")
+            session.create_timestamp(10)
             session.stop_timer()
-            session.start_timer("[21-08][11-00-00]")
-            session.create_timestamp(30)  # segment without a path
+            session.start_timer()  # in-app timer: no OBS name at all
+            session.create_timestamp(20)
             session.stop_timer()
-            session.set_recording_path(1, "E:/rec/[21-08][10-00-00].mp4")
+            session.recordings[1].path = "E:/rec/"  # unusable basename
             session.save()
 
             with open(os.path.join(folder, "My Project.md"), encoding="utf-8") as handle:
                 markdown = handle.read()
-            uri_seg = replay_file_uri("E:/rec/[21-08][10-00-00].mp4")
-            uri_replay = replay_file_uri("E:/Vids/replay.mp4")
-            # The pending timestamp in the pathed segment gets the line.
-            self.assertIn(
-                f"  - Footage: [[21-08][10-00-00].mp4]({uri_seg}#t=20)", markdown
+            self.assertIn("### [21-08][10-00-00]", markdown)
+            self.assertIn("### Recording 2", markdown)
+
+
+class VideoRelinkTests(unittest.TestCase):
+    """Relinking a moved segment/replay video onto its new disk location."""
+
+    def _session(self, folder):
+        return TimestampSession(folder, "My Project", load_existing=False)
+
+    @staticmethod
+    def _make_file(folder, name):
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        with open(path, "wb") as handle:
+            handle.write(b"video")
+        return path
+
+    def test_relink_recording_updates_path_persists_and_rewrites_markdown(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as moved:
+            session = self._session(folder)
+            session.start_timer("[21-08][10-00-00]")
+            session.create_timestamp(30)
+            session.stop_timer()
+            session.set_recording_path(
+                1, os.path.join(moved, "old", "[21-08][10-00-00].mp4")
             )
-            # The replay's own line stays fragment-less (newline-terminated
-            # so the assertion cannot swallow a hypothetical suffix).
-            self.assertIn(f"  - Footage: [replay.mp4]({uri_replay})\n", markdown)
-            # Ungrouped section: no footage at all.
-            earlier_at = markdown.index("### Earlier timestamps")
-            earlier_section = markdown[
-                earlier_at:markdown.index("### [21-08][10-00-00]")
-            ]
-            self.assertNotIn("Footage:", earlier_section)
-            # Segment without a path: no Footage lines under it.
-            second_section = markdown[markdown.index("### [21-08][11-00-00]"):]
-            self.assertNotIn("Footage:", second_section)
+            moved_file = self._make_file(moved, "[21-08][10-00-00].mp4")
 
-    def test_markdown_entry_footage_includes_pending_entries(self):
-        with tempfile.TemporaryDirectory() as folder:
-            session = self._session(folder)
-            session.start_timer("[21-08][10-00-00]")
-            session.create_timestamp(15)  # pending, never recorded
-            session.stop_timer()
-            session.set_recording_path(1, "E:/rec/[21-08][10-00-00].mp4")
-            session.save()
+            self.assertTrue(session.relink_recording_video(1, moved_file))
+            expected = os.path.normpath(os.path.abspath(moved_file))
+            self.assertEqual(session.recordings[0].path, expected)
+
+            restored = TimestampSession(folder, "My Project")
+            self.assertEqual(restored.recordings[0].path, expected)
 
             with open(os.path.join(folder, "My Project.md"), encoding="utf-8") as handle:
                 markdown = handle.read()
-            uri = replay_file_uri("E:/rec/[21-08][10-00-00].mp4")
-            self.assertIn(f"  - Footage: [[21-08][10-00-00].mp4]({uri}#t=15)", markdown)
+            # The header is rendered from the stored path, so the relinked
+            # segment keeps naming its video; no link lines are written.
+            self.assertIn("### [21-08][10-00-00].mp4", markdown)
+            self.assertNotIn("Footage", markdown)
 
-    def test_markdown_entry_lines_link_moment_when_segment_has_path(self):
-        with tempfile.TemporaryDirectory() as folder:
+    def test_relink_recording_rejects_unknown_segment_and_unusable_paths(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as moved:
             session = self._session(folder)
             session.start_timer("[21-08][10-00-00]")
-            linked = session.create_timestamp(734)
             session.stop_timer()
-            session.set_recording_path(1, "E:/rec/[21-08][10-00-00].mp4")
-            session.save()
+            stale = os.path.join(moved, "gone.mp4")
+            session.set_recording_path(1, stale)
+            usable = self._make_file(moved, "clip.mp4")
+
+            for bad in ("", "   ", folder, os.path.join(moved, "missing.mp4")):
+                with self.assertRaises(ValueError):
+                    session.relink_recording_video(1, bad)
+            with self.assertRaises(ValueError):
+                session.relink_recording_video(99, usable)
+            self.assertEqual(session.recordings[0].path, stale)
+
+    def test_relink_to_unchanged_path_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as moved:
+            session = self._session(folder)
+            session.start_timer("[21-08][10-00-00]")
+            session.stop_timer()
+            current = self._make_file(moved, "clip.mp4")
+            expected = os.path.normpath(os.path.abspath(current))
+            session.set_recording_path(1, expected)
+
+            self.assertFalse(session.relink_recording_video(1, current))
+            self.assertEqual(session.recordings[0].path, expected)
+
+    def test_relink_replay_updates_file_persists_and_rewrites_markdown(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as moved:
+            session = self._session(folder)
+            name = "replay- [21-08][17-44-10].mp4"
+            entry = session.create_replay_entry(os.path.join(moved, "old", name))
+            moved_file = self._make_file(moved, name)
+
+            self.assertTrue(session.relink_replay_video(entry.id, moved_file))
+            expected = os.path.normpath(os.path.abspath(moved_file))
+            self.assertEqual(entry.replay_file, expected)
+
+            restored = TimestampSession(folder, "My Project")
+            self.assertEqual(restored.get(entry.id).replay_file, expected)
 
             with open(os.path.join(folder, "My Project.md"), encoding="utf-8") as handle:
                 markdown = handle.read()
-            uri = replay_file_uri("E:/rec/[21-08][10-00-00].mp4")
-            # Per-entry line: the segment video at the entry's offset.
-            self.assertIn(
-                f"  - Footage: [[21-08][10-00-00].mp4]({uri}#t=734)", markdown
+            # Replay rows name the clip in their own text; no link is written.
+            self.assertNotIn("Footage", markdown)
+            self.assertIn("🎬 Replay: replay- [21-08][17-44-10]", markdown)
+
+            # Replay-only: unknown ids and plain timestamps are rejected.
+            timestamp = session.create_timestamp(10)
+            with self.assertRaises(ValueError):
+                session.relink_replay_video(999, moved_file)
+            with self.assertRaises(ValueError):
+                session.relink_replay_video(timestamp.id, moved_file)
+            self.assertEqual(entry.replay_file, expected)
+
+    def test_relink_missing_videos_matches_basenames_for_segments_and_replays(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as moved:
+            session = self._session(folder)
+            for name in ("[21-08][10-00-00]", "[21-08][11-00-00]", "[21-08][12-00-00]"):
+                session.start_timer(name)
+                session.create_timestamp(10)
+                session.stop_timer()
+
+            keep_dir = os.path.join(folder, "keep")
+            keep_file = self._make_file(keep_dir, "[21-08][12-00-00].mp4")
+            session.set_recording_path(
+                1, os.path.join(moved, "old", "[21-08][10-00-00].mp4")
             )
-            # The segment-header line keeps its original fragment-less shape.
-            self.assertIn(f"- Footage: [[21-08][10-00-00].mp4]({uri})\n", markdown)
-            entry_at = markdown.index(f"{linked.recording_index:03d} 00:12:14")
-            moment_at = markdown.index("  - Footage: [", entry_at)
-            self.assertLess(entry_at, moment_at)
+            session.set_recording_path(
+                2, os.path.join(moved, "old", "[21-08][11-00-00].mp4")
+            )
+            session.set_recording_path(3, keep_file)
+            replay = session.create_replay_entry(
+                os.path.join(moved, "old", "replay.mp4")
+            )
+            moved_first = self._make_file(moved, "[21-08][10-00-00].mp4")
+            # A same-named file for segment 3 exists here too — but its stored
+            # path still resolves, so it must stay untouched.
+            self._make_file(moved, "[21-08][12-00-00].mp4")
+            moved_replay = self._make_file(moved, "replay.mp4")
+
+            self.assertEqual(session.count_missing_videos(), 3)
+            relinked, still_missing = session.relink_missing_videos(moved)
+
+            self.assertEqual((relinked, still_missing), (2, 1))
+            self.assertEqual(
+                session.recordings[0].path,
+                os.path.normpath(os.path.abspath(moved_first)),
+            )
+            self.assertEqual(session.recordings[2].path, keep_file)
+            self.assertEqual(
+                session.get(replay.id).replay_file,
+                os.path.normpath(os.path.abspath(moved_replay)),
+            )
+            stale = os.path.join(moved, "old", "[21-08][11-00-00].mp4")
+            self.assertEqual(session.recordings[1].path, stale)
+
+    def test_relink_missing_videos_skips_ambiguous_basenames(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as moved:
+            session = self._session(folder)
+            for name in ("[21-08][10-00-00]", "[21-08][11-00-00]"):
+                session.start_timer(name)
+                session.create_timestamp(10)
+                session.stop_timer()
+            # Two different sources share a file name: guessing one would
+            # silently point a segment at the other's footage.
+            first = os.path.join(folder, "a", "clip.mp4")
+            second = os.path.join(folder, "b", "clip.mp4")
+            session.set_recording_path(1, first)
+            session.set_recording_path(2, second)
+            self._make_file(moved, "clip.mp4")
+
+            self.assertEqual(session.relink_missing_videos(moved), (0, 2))
+            self.assertEqual(session.recordings[0].path, first)
+            self.assertEqual(session.recordings[1].path, second)
+
+    def test_relink_missing_videos_bad_folder_is_safe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = self._session(folder)
+            session.start_timer("[21-08][10-00-00]")
+            session.stop_timer()
+            stale = os.path.join(folder, "gone", "clip.mp4")
+            session.set_recording_path(1, stale)
+            not_a_folder = self._make_file(folder, "not_a_folder.mp4")
+
+            for bad in ("", "   ", os.path.join(folder, "nope"), not_a_folder):
+                self.assertEqual(session.relink_missing_videos(bad), (0, 1))
+            self.assertEqual(session.recordings[0].path, stale)
 
 
 class EntryFootageResolutionTests(unittest.TestCase):
@@ -1035,13 +1157,6 @@ class FootageOffsetMathTests(unittest.TestCase):
         self.assertEqual(footage_seek_value(734.7), "734.5")
         self.assertEqual(footage_seek_value(0), "0")
         self.assertEqual(footage_seek_value(-5), "0")
-
-    def test_footage_fragment_value_is_compact(self):
-        self.assertEqual(footage_fragment_value(734), "734")
-        self.assertEqual(footage_fragment_value(734.5), "734.5")
-        self.assertEqual(footage_fragment_value(734.5298), "734.53")
-        self.assertEqual(footage_fragment_value(0.0004), "0")
-        self.assertEqual(footage_fragment_value(-5), "0")
 
 
 class FootagePlayerDetectionTests(unittest.TestCase):
@@ -1921,14 +2036,12 @@ class ReplayEntryTests(unittest.TestCase):
         )
         self.assertEqual(entry.kind, "timestamp")
 
-    def test_markdown_replay_line_has_name_state_and_footage_link(self):
+    def test_markdown_replay_line_has_name_state_and_no_link(self):
         with tempfile.TemporaryDirectory() as folder:
             session = self._project_session(folder)
             session.start_timer("[21-08][17-40-00]")
             session.create_timestamp(5)  # plain timestamps render unchanged
-            replay = session.create_replay_entry(
-                "E:/Vids/replay- [21-08][17-44-10].mp4"
-            )
+            session.create_replay_entry("E:/Vids/replay- [21-08][17-44-10].mp4")
 
             with open(os.path.join(folder, "My Project.md"), encoding="utf-8") as handle:
                 markdown = handle.read()
@@ -1936,12 +2049,8 @@ class ReplayEntryTests(unittest.TestCase):
                 "002 00:00:00 — 🎬 Replay: replay- [21-08][17-44-10], pending",
                 markdown,
             )
-            uri = replay_file_uri(replay.replay_file)
-            self.assertIsNotNone(uri)
-            self.assertIn(
-                f"  - Footage: [replay- [21-08][17-44-10].mp4]({uri})",
-                markdown,
-            )
+            self.assertNotIn("Footage", markdown)
+            self.assertNotIn("file:///", markdown)
             # The plain timestamp line keeps its original shape.
             self.assertIn("001 00:00:05 — pending", markdown)
             self.assertNotIn("🎬 Replay", markdown.split("001 00:00:05")[0])
@@ -1959,7 +2068,7 @@ class ReplayEntryTests(unittest.TestCase):
                 markdown = handle.read()
             self.assertIn("[00:00:00](R01-001_00-00-00.wav)", markdown)
             self.assertIn('🎬 Replay: replay, completed, 3.0s — "Nice play" #kill', markdown)
-            self.assertIn("  - Footage: [replay.mp4](", markdown)
+            self.assertNotIn("Footage", markdown)
 
     def test_replay_audio_path_follows_segment_naming(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1981,23 +2090,6 @@ class ReplayEntryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "recording"):
                 session.remove_entry(replay.id)
             self.assertEqual(len(session.entries), 1)
-
-    @unittest.skipUnless(sys.platform == "win32", "drive-letter URI form")
-    def test_replay_file_uri_windows_form(self):
-        self.assertEqual(
-            replay_file_uri("E:/Vids/my replay.mp4"),
-            "file:///E:/Vids/my%20replay.mp4",
-        )
-
-    def test_replay_file_uri_generic_properties(self):
-        uri = replay_file_uri("E:/Vids/my replay.mp4")
-        if sys.platform == "win32":
-            self.assertTrue(uri.startswith("file:///"))
-        self.assertTrue(uri.endswith("my%20replay.mp4"))
-
-    def test_replay_file_uri_handles_missing_input(self):
-        self.assertIsNone(replay_file_uri(None))
-        self.assertIsNone(replay_file_uri(""))
 
     def test_replay_display_name_strips_extension(self):
         self.assertEqual(

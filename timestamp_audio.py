@@ -16,7 +16,6 @@ import threading
 import time
 import wave
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -168,20 +167,6 @@ def replay_display_name(replay_path: Optional[str]) -> str:
     return stem or "Unknown replay"
 
 
-def replay_file_uri(replay_path: Optional[str]) -> Optional[str]:
-    """Return an absolute file:/// URI for a replay video, or None.
-
-    Used for Markdown links to footage that lives outside the project folder.
-    pathlib handles Windows drive letters and percent-escaping of spaces.
-    """
-    if not replay_path:
-        return None
-    try:
-        return Path(os.path.abspath(str(replay_path))).as_uri()
-    except (ValueError, OSError):
-        return None
-
-
 # ── Watch-from-here: opening footage at an entry's offset ──────────────────
 
 # Seek-argument templates per known player, used when players are
@@ -220,18 +205,6 @@ def footage_seek_value(seconds: float) -> str:
     value = max(0.0, float(seconds))
     rounded = round(value * 2.0) / 2.0
     text = f"{rounded:.1f}".rstrip("0").rstrip(".")
-    return text or "0"
-
-
-def footage_fragment_value(seconds: float) -> str:
-    """Seek offset for ``#t=`` media fragments: compact, no sci notation.
-
-    Millisecond-precision and no trailing zeros: 734 → "734",
-    734.5298 → "734.53", 0 → "0". VLC and browsers honor the fragment;
-    players that ignore it simply open the video from the start.
-    """
-    value = max(0.0, float(seconds))
-    text = f"{value:.3f}".rstrip("0").rstrip(".")
     return text or "0"
 
 
@@ -519,8 +492,19 @@ class RecordingInfo:
         )
 
     def header(self) -> str:
-        """Display/Markdown header for this segment."""
+        """Display header for this segment (app list rows)."""
         return self.name or f"Recording {self.number}"
+
+    def markdown_header(self) -> str:
+        """Markdown section header: the video's file name when known.
+
+        The log deliberately carries no video links (``file:///`` targets do
+        not open from Markdown viewers), so the file name itself marks where
+        the segment's timestamps begin. Segments without a stored OBS path
+        keep the plain segment header.
+        """
+        name = os.path.basename(str(self.path).strip()) if self.path else ""
+        return name or self.header()
 
     def duration_seconds(self) -> Optional[float]:
         """Total recording length in seconds, or None while still open."""
@@ -789,6 +773,133 @@ class TimestampSession:
         recording.video_start_elapsed = value
         self.save()
 
+    @staticmethod
+    def _clean_video_path(path: str) -> str:
+        """Return the absolute, normalized path of an existing video file.
+
+        Relinking is always an explicit user pick, so an unusable value is
+        reported to the caller instead of turning into a silent no-op:
+        empty strings, directories and files that do not exist raise
+        ``ValueError``.
+        """
+        cleaned = str(path or "").strip()
+        if not cleaned:
+            raise ValueError("A video path is required")
+        absolute = os.path.normpath(os.path.abspath(cleaned))
+        if not os.path.isfile(absolute):
+            raise ValueError(f"Video file not found: {absolute}")
+        return absolute
+
+    def relink_recording_video(self, number: int, path: str) -> bool:
+        """Point a segment at its recording video's new location on disk.
+
+        Used when the OBS output folder was moved and the user clicked the
+        segment's 📼 or a row's ⏩ opener: the picker's choice replaces the
+        stale path in session.json, and the regenerated log names the segment
+        with the new video's file name. Returns True when the stored path
+        actually changed; unknown segments and unusable paths raise
+        ``ValueError`` so the caller can report them.
+        """
+        recording = self._get_recording(number)
+        if recording is None:
+            raise ValueError(f"Unknown recording segment: {number}")
+        absolute = self._clean_video_path(path)
+        if recording.path == absolute:
+            return False
+        recording.path = absolute
+        self.save()
+        return True
+
+    def relink_replay_video(self, entry_id: int, path: str) -> bool:
+        """Point a replay entry at its clip's new location on disk.
+
+        Same contract as relink_recording_video: replay-kind entries only,
+        the new file must exist, and True means the stored value changed.
+        """
+        entry = self.get(entry_id)
+        if entry is None or entry.kind != "replay":
+            raise ValueError(f"Unknown replay entry: {entry_id}")
+        absolute = self._clean_video_path(path)
+        if entry.replay_file == absolute:
+            return False
+        entry.replay_file = absolute
+        self.save()
+        return True
+
+    def _missing_videos(self) -> list[tuple[object, str]]:
+        """Every stored video path that no longer points at a file.
+
+        Returns ``(holder, stored_path)`` pairs where holder is a
+        ``RecordingInfo`` (segment videos) or a ``TimestampEntry`` (replay
+        clips). Segments without a path — timer-only and pre-path-era ones —
+        are not missing, they simply have nothing to relink.
+        """
+        missing: list[tuple[object, str]] = [
+            (recording, str(recording.path))
+            for recording in self.recordings
+            if recording.path and not os.path.isfile(recording.path)
+        ]
+        missing.extend(
+            (entry, str(entry.replay_file))
+            for entry in self.entries
+            if entry.kind == "replay"
+            and entry.replay_file
+            and not os.path.isfile(entry.replay_file)
+        )
+        return missing
+
+    def count_missing_videos(self) -> int:
+        """How many stored segment/replay video paths point at no file."""
+        return len(self._missing_videos())
+
+    def relink_missing_videos(self, folder: str) -> tuple[int, int]:
+        """Relink every missing video whose file name exists in ``folder``.
+
+        One pick repairing the clicked video usually means the whole OBS
+        folder moved, so the rest of the project's clips are matched by
+        exact file name (case-insensitive, non-recursive, this folder only)
+        and their stale paths rewritten. Names shared by two missing sources
+        are skipped rather than guessed, and paths that still resolve are
+        never touched. Returns ``(relinked, still_missing)``; a missing or
+        unreadable folder relinks nothing and only reports the gaps.
+        """
+        missing = self._missing_videos()
+        cleaned = str(folder or "").strip()
+        if not cleaned:
+            return 0, len(missing)
+        folder_path = os.path.normpath(os.path.abspath(cleaned))
+        if not os.path.isdir(folder_path):
+            return 0, len(missing)
+        try:
+            lookup = {
+                os.path.normcase(name): os.path.join(folder_path, name)
+                for name in os.listdir(folder_path)
+                if os.path.isfile(os.path.join(folder_path, name))
+            }
+        except OSError:
+            return 0, len(missing)
+
+        names = [os.path.normcase(os.path.basename(stored)) for _, stored in missing]
+        occurrences: dict[str, int] = {}
+        for name in names:
+            occurrences[name] = occurrences.get(name, 0) + 1
+
+        changed = 0
+        for (holder, _stored), name in zip(missing, names):
+            if occurrences.get(name) != 1:
+                continue
+            candidate = lookup.get(name)
+            if not candidate:
+                continue
+            if isinstance(holder, RecordingInfo):
+                holder.path = candidate
+            else:
+                holder.replay_file = candidate
+            changed += 1
+        if changed:
+            self.save()
+        return changed, self.count_missing_videos()
+
     def get_entry_footage(self, entry_id: int) -> Optional[tuple[str, float]]:
         """Resolve where an entry's moment lives in its segment's footage.
 
@@ -797,8 +908,7 @@ class TimestampSession:
         replay-kind entries open their **own** linked clip (its start differs
         from the moment by the buffer length, which the app never learns),
         and ungrouped or manual-timer entries have no footage at all. This is
-        the single source of truth for the GUI's ⏩ launcher and the
-        Markdown per-entry Footage line.
+        the single source of truth for the GUI's ⏩ launcher.
         """
         entry = self.get(entry_id)
         if entry is None or entry.kind != "timestamp":
@@ -1313,27 +1423,10 @@ class TimestampSession:
         else:
             head = f"- {lead} — {state}"
         lines = [head + entry.annotation_suffix()]
-        if entry.kind == "replay":
-            uri = replay_file_uri(entry.replay_file)
-            if uri:
-                footage_name = os.path.basename(str(entry.replay_file))
-                lines.append(f"  - Footage: [{footage_name}]({uri})")
         if entry.screenshot_file:
             # Obsidian wikilink embed: bare filename resolves vault-wide,
             # so no folder path is needed.
             lines.append(f"  - ![[{os.path.basename(entry.screenshot_file)}]]")
-        if entry.kind == "timestamp":
-            footage = self.get_entry_footage(entry.id)
-            if footage:
-                video_path, offset = footage
-                uri = replay_file_uri(video_path)
-                if uri:
-                    footage_name = os.path.basename(str(video_path))
-                    # Media fragment: honored by VLC/browser handlers, safely
-                    # ignored by players that do not parse it (opens at 0).
-                    lines.append(
-                        f"  - Footage: [{footage_name}]({uri}#t={footage_fragment_value(offset)})"
-                    )
         if len(entry.takes) > 1:
             # Alternate retakes under the headline link; the active take is
             # already linked there, so only the others are listed.
@@ -1374,16 +1467,13 @@ class TimestampSession:
             if not entries:
                 continue
             wrote_any = True
-            lines.append(f"### {header}")
+            # The video file name heads the segment (no links: file:///
+            # targets never open from Markdown viewers); pathless segments
+            # keep their plain header.
+            lines.append(
+                f"### {recording.markdown_header() if recording is not None else header}"
+            )
             lines.append("")
-            if recording is not None and recording.path:
-                # Same Footage line shape replay entries use; the video lives
-                # outside the project folder, so link it by file:/// URI.
-                uri = replay_file_uri(recording.path)
-                if uri:
-                    footage_name = os.path.basename(str(recording.path))
-                    lines.append(f"- Footage: [{footage_name}]({uri})")
-                    lines.append("")
             for entry in entries:
                 lines.extend(self._markdown_entry_lines(entry))
             duration = (

@@ -54,7 +54,7 @@ Example:
   - Once connected, it passively checks the socket so an OBS exit is noticed and retried.
   - Wrong-password failures surface even from watchdog retries — a red `● OBS auth failed` header plus a status-bar hint ("OBS refused the password — click ⚙ to edit") — de-duplicated so repeated pulses stay quiet.
   - Clicking **Disconnect** also pauses auto-connect until **Connect OBS** is clicked again.
-  - Edited in-app via the header ⚙ button (host, port, password, auto-connect), which saves and reconnects immediately.
+  - Edit and save these in **⚙ Settings → OBS**, which also shows connection status and provides Connect/Disconnect controls. Saving reconnects when already connected or auto-connect is enabled.
 - `audio_device`: selected PortAudio input index, or `null` for system default.
 - `playback_settings`: optional watch-from-here player override for the ⏩ button (`{"player_path": "", "player_args": null}`).
   - When `player_path` is empty the app auto-detects a seek-capable player: mpv on `PATH`, then VLC under `%ProgramFiles%\VideoLAN\VLC`. With neither installed, footage opens in the default player from the start and the offset time is copied to the clipboard.
@@ -76,11 +76,11 @@ Example:
   - Manage tags in-app through the tag library dialog (header **🏷 Tags** button or **＋ New tag** inside the edit dialog); every change there rewrites this key immediately.
   - Hand-editing still works and loads on the next launch.
 
-The GUI saves tag definitions immediately when changed in the tag library and saves the remaining settings on close or project/folder changes.
+In **⚙ Settings → General**, microphone, output folder, and timestamp hotkey changes save immediately. OBS edits are saved in the **OBS** tab; tag definitions save immediately in the tag library. Other settings also persist on close or project/folder changes.
 
 ## Hotkey capture
 
-Click the **Timestamp hotkey** button, press a keyboard key or an auxiliary mouse button (Mouse 4, Mouse 5, or middle click), and the new key is applied immediately. Left/right clicks are excluded on purpose. Press `Esc` to cancel. The GUI button and global listener both update without restarting the app.
+In **⚙ Settings → General**, click the **Timestamp hotkey** button, press a keyboard key or an auxiliary mouse button (Mouse 4, Mouse 5, or middle click), and the new key is applied immediately. Left/right clicks are excluded on purpose. Press `Esc` to cancel. The GUI button and global listener both update without restarting the app.
 
 Hotkey triggering tolerates missed release events: a key re-fires if pressed again after a short window even when Windows never delivered the release, so a hotkey cannot silently stop working mid-session.
 

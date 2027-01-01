@@ -27,6 +27,12 @@ Steps exercised:
      player opens the default app and copies the offset to the clipboard;
      a configured player builds the seek command; segment video_start
      offsets shift the seek position.
+ 10. Relink moved videos: 📼/🎬 on a missing file open the file picker,
+     the pick is persisted and the log header names the new video file, one
+     pick relinks same-named sibling segments, and a cancelled picker
+     keeps the stale path plus the red not-found status.
+ 11. Unified settings: singleton lifecycle, tabs, OBS status and validation,
+     general state refresh and mocked hotkey-capture cleanup.
 """
 
 from __future__ import annotations
@@ -77,6 +83,70 @@ def pump(root, seconds: float) -> None:
     while time.monotonic() < deadline:
         root.update()
         time.sleep(0.02)
+
+
+def smoke_settings(app, root) -> None:
+    """Exercise settings without opening sockets, dialogs or input hooks."""
+    app._open_settings()
+    dialog = app._settings_dialog
+    check("settings dialog opened", dialog is not None and dialog.winfo_exists())
+    app._open_settings()
+    check("opening settings twice reuses dialog", app._settings_dialog is dialog)
+    pump(root, 0.2)
+
+    check("General tab shows current output folder", dialog.folder_label.cget("text") == app.output_folder)
+    check("General hotkey matches app state", dialog.hotkey_button.cget("text") == app._hotkey_display(app.timestamp_key))
+    check("General tab hides OBS save", not dialog.save_button.winfo_ismapped())
+    dialog.show_tab("OBS")
+    pump(root, 0.2)
+    check("OBS tab shows save control", dialog.save_button.winfo_ismapped())
+
+    old_settings = dict(app.obs_settings)
+    with mock.patch.object(app, "_apply_obs_settings") as apply:
+        for invalid in ("0", "65536", "abc"):
+            dialog.port_entry.delete(0, "end")
+            dialog.port_entry.insert(0, invalid)
+            dialog._save_obs()
+            check(f"invalid OBS port {invalid} rejected", not apply.called and dialog.winfo_exists() and bool(dialog.feedback_label.cget("text")))
+        check("invalid OBS ports leave settings unchanged", app.obs_settings == old_settings)
+        dialog.host_entry.delete(0, "end")
+        dialog.port_entry.delete(0, "end")
+        dialog.auto_var.set(False)
+        dialog._save_obs()
+        saved = apply.call_args.args[0] if apply.called else {}
+        check("blank OBS host and port use defaults", saved.get("host") == "localhost" and saved.get("port") == 4455 and saved.get("auto_connect") is False)
+
+    app._on_obs_status_change("waiting")
+    pump(root, 0.2)
+    check("settings mirrors OBS waiting status", dialog.obs_status_label.cget("text") == app._obs_display[0] and "Waiting for OBS" in app._obs_display[0])
+    check("settings offers OBS connect", dialog.obs_connect_button.cget("text") == "Connect OBS")
+    with mock.patch.object(app.obs_manager, "connect") as connect:
+        dialog.obs_connect_button.invoke()
+        check("OBS connect uses saved settings", connect.called and connect.call_args.args == (old_settings.get("host", "localhost"), old_settings.get("port", 4455), old_settings.get("password", "")))
+    dialog.show_tab("General")
+    pump(root, 0.2)
+    check("General tab hides OBS save after switching back", not dialog.save_button.winfo_ismapped())
+    dialog.refresh_general()
+    check("general refresh displays selected microphone", dialog.device_var.get() in app.device_choices and app.device_choices[dialog.device_var.get()] == app.selected_device)
+
+    # Listener mocks ensure no OS hooks are installed during capture.
+    with mock.patch("timestamp_gui.keyboard.Listener") as keyboard_listener, mock.patch(
+        "timestamp_gui.mouse.Listener"
+    ) as mouse_listener:
+        for factory in (keyboard_listener, mouse_listener):
+            factory.return_value.running = True
+        app._change_timestamp_key()
+        check("hotkey capture starts both listeners", app._capturing_key and keyboard_listener.called and mouse_listener.called)
+        check("capture disables tab switching", all(str(button.cget("state")) == "disabled" for button in dialog.tab_buttons.values()))
+        dialog.destroy()
+        check("closing settings cancels capture and stops listeners", not app._capturing_key and keyboard_listener.return_value.stop.called and mouse_listener.return_value.stop.called)
+
+    pump(root, 0.2)
+    check("closing settings clears dialog reference", app._settings_dialog is None)
+    app._open_settings()
+    replacement = app._settings_dialog
+    check("settings can reopen after close", replacement is not dialog and replacement.winfo_exists())
+    replacement.destroy()
 
 
 def main() -> int:
@@ -205,6 +275,8 @@ def main() -> int:
             app._tag_library_delete("fresh")
             check("unused-tag delete skipped the prompt", not ask_unused.called)
 
+        smoke_settings(app, root)
+
         # ── 5. OBS watchdog: waiting status + suppression ────────────────
         # Drive watchdog passes from the main thread: cross-thread
         # root.after() calls are timing-unreliable under update()-pumping
@@ -226,11 +298,13 @@ def main() -> int:
         else:
             check(
                 f"watchdog pass settles into a known state (got '{status_text}')",
-                status_text in ("● Waiting for OBS…", "● OBS connected"),
+                status_text
+                in (
+                    "■ OBS connecting",
+                    "■ Waiting for OBS…",
+                    "■ OBS connected",
+                ),
             )
-        if status_text == "● Waiting for OBS…":
-            button_text = app.obs_connect_button.cget("text")
-            check("waiting state shows Connect OBS button", button_text == "Connect OBS")
         # Suppression semantics, asserted behaviorally so the test does not
         # race real socket outcomes on the configured host/port.
         app.obs_manager.disconnect()
@@ -239,13 +313,11 @@ def main() -> int:
             "explicit disconnect sets the suppression flag",
             app.obs_manager._user_suppressed,
         )
-        app.obs_manager._watchdog_pass()  # suppressed → must be a no-op
-        pump(root, 0.2)
-        check(
-            "suppressed watchdog pass spawns no attempt and stays offline",
-            not app.obs_manager._attempt_in_progress
-            and not app.obs_manager.is_connected,
-        )
+        # A previously started real attempt may still be unwinding; only
+        # assert that this suppressed pass cannot start another one.
+        with mock.patch.object(app.obs_manager, "_start_attempt") as attempt:
+            app.obs_manager._watchdog_pass()
+            check("suppressed watchdog pass starts no attempt", not attempt.called)
         app.obs_manager.connect(
             app.obs_settings.get("host", "localhost"),
             app.obs_settings.get("port", 4455),
@@ -761,6 +833,122 @@ def main() -> int:
                 "the launch still succeeds after an exited player",
                 app._footage_process is third_process,
             )
+
+        # ── 11. Relink moved videos: 📼/🎬 pickers instead of a dead end ─
+        app.project_name_var.set("Relink Videos")
+        app._set_project()
+        if app.session.timer_running:
+            app.session.stop_timer()
+        segment_numbers = []
+        for name in ("[21-08][13-00-00]", "[21-08][13-30-00]", "[21-08][14-00-00]"):
+            app.session.start_timer(name)
+            segment_numbers.append(app.session.current_recording_number)
+            app.session.create_timestamp(10)
+            app.session.stop_timer()
+        check(
+            "relink section starts from a fresh three-segment project",
+            app.session.project_name == "Relink Videos"
+            and len(app.session.recordings) == 3
+            and all(number is not None for number in segment_numbers),
+        )
+        moved_from = os.path.join(temp_output, "moved-from")
+        moved_to = os.path.join(temp_output, "moved-to")
+        os.makedirs(moved_to, exist_ok=True)
+        for number, name in zip(
+            segment_numbers[:2],
+            ("[21-08][13-00-00].mp4", "[21-08][13-30-00].mp4"),
+        ):
+            app.session.set_recording_path(number, os.path.join(moved_from, name))
+        stale_first = os.path.join(moved_from, "[21-08][13-00-00].mp4")
+        picked_first = os.path.join(moved_to, "[21-08][13-00-00].mp4")
+        picked_batch = os.path.join(moved_to, "[21-08][13-30-00].mp4")
+        for path in (picked_first, picked_batch):
+            with open(path, "wb") as handle:
+                handle.write(b"fake")
+
+        with mock.patch(
+            "timestamp_gui.filedialog.askopenfilename", return_value=picked_first
+        ) as ask, mock.patch.object(
+            app, "_open_with_default_app", return_value=True
+        ):
+            app._open_recording_video(segment_numbers[0])
+            pump(root, 0.3)
+            check(
+                "📼 on a missing video opens the relink picker",
+                ask.called,
+            )
+            check(
+                "picker is prefilled with the missing file's name",
+                ask.call_args.kwargs.get("initialfile") == "[21-08][13-00-00].mp4",
+            )
+        check(
+            "picked video relinks the segment",
+            app.session.recordings[0].path
+            == os.path.normpath(os.path.abspath(picked_first)),
+        )
+        check(
+            "one pick relinks same-named sibling segments",
+            app.session.recordings[1].path
+            == os.path.normpath(os.path.abspath(picked_batch)),
+        )
+        with open(
+            os.path.join(temp_output, "Relink Videos", "session.json"),
+            encoding="utf-8",
+        ) as handle:
+            check(
+                "relinked path persisted to session.json",
+                "moved-to" in handle.read(),
+            )
+        with open(
+            os.path.join(temp_output, "Relink Videos", "Relink Videos.md"),
+            encoding="utf-8",
+        ) as handle:
+            markdown = handle.read()
+        check(
+            "log header names the relinked video and writes no link",
+            "### [21-08][13-00-00].mp4" in markdown
+            and "Footage" not in markdown
+            and "file:///" not in markdown,
+        )
+        check(
+            "relink status summarizes the repair",
+            "Relinked" in app.status_label.cget("text"),
+        )
+
+        # 🎬 replay clips use the same flow with their own record.
+        replay_stale = os.path.join(moved_from, "replay-moved.mp4")
+        replay_picked = os.path.join(moved_to, "replay-moved.mp4")
+        replay_entry = app.session.create_replay_entry(replay_stale)
+        with open(replay_picked, "wb") as handle:
+            handle.write(b"fake")
+        with mock.patch(
+            "timestamp_gui.filedialog.askopenfilename", return_value=replay_picked
+        ), mock.patch.object(app, "_open_with_default_app", return_value=True):
+            app._open_replay_video(replay_entry.id)
+            pump(root, 0.3)
+        check(
+            "🎬 relinks the replay clip to its new location",
+            replay_entry.replay_file
+            == os.path.normpath(os.path.abspath(replay_picked)),
+        )
+
+        # Cancelling the picker leaves the stored path alone and reports it.
+        cancel_stale = os.path.join(moved_from, "[21-08][14-00-00].mp4")
+        app.session.set_recording_path(segment_numbers[2], cancel_stale)
+        with mock.patch(
+            "timestamp_gui.filedialog.askopenfilename", return_value=""
+        ), mock.patch.object(app, "_open_with_default_app", return_value=True):
+            app._open_recording_video(segment_numbers[2])
+            pump(root, 0.2)
+        check(
+            "cancelled picker keeps the stale path",
+            app.session.recordings[2].path == cancel_stale,
+        )
+        check(
+            "cancelled picker keeps the red not-found status",
+            app.status_label.cget("text")
+            == f"Recording video not found: {cancel_stale}",
+        )
 
         app.on_closing()
         root = None

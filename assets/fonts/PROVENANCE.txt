@@ -1,0 +1,49 @@
+Vendored UI fonts — provenance (static TTFs, bundled locally; no runtime downloads)
+Downloaded 2027-01-01. Only the faces listed below are vendored; italics and other
+weights were intentionally excluded.
+
+Inter (Regular 400, Bold 700) — official upstream release, rsms/inter v4.1 (2024-11-16)
+  Archive : https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
+            (33,707,794 bytes; SHA-256 of the downloaded archive:
+             9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e)
+  Members : extras/ttf/Inter-Regular.ttf, extras/ttf/Inter-Bold.ttf (static faces,
+            not the InterVariable.ttf variable font also in the archive)
+  License : SIL Open Font License 1.1 — Inter-OFL.txt is the upstream LICENSE.txt,
+            copied verbatim (SHA-256 262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a)
+  Inter-Regular.ttf : 411,640 bytes, SHA-256 40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82
+            Font version "4.001;git-9221beed3"; family "Inter", subfamily "Regular",
+            full name "Inter Regular", PostScript "Inter-Regular";
+            OS/2 usWeightClass 400; head.macStyle 0 (not bold).
+  Inter-Bold.ttf    : 420,428 bytes, SHA-256 288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f
+            Font version "4.001;git-9221beed3"; family "Inter", subfamily "Bold",
+            full name "Inter Bold", PostScript "Inter-Bold";
+            OS/2 usWeightClass 700; head.macStyle 1 (bold bit set).
+
+DM Mono (Regular 400, Medium 500) — Google Fonts distribution, google/fonts repo
+  Source  : https://raw.githubusercontent.com/google/fonts/main/ofl/dmmono/<file>
+            (upstream project: https://github.com/googlefonts/dm-mono)
+            Both TTFs last changed upstream in commit
+            85f32a0254c400b643d7ce589b91a2ad29bea73b (2020-04-15); blobs:
+            DMMono-Regular.ttf 1cdda9146d31e5dfb28cf299548b73f502142ccc,
+            DMMono-Medium.ttf  3e7a7634be5f0c2414f71f459c63c521ce59c5f2.
+  License : SIL Open Font License 1.1 — DMMono-OFL.txt is the upstream OFL.txt,
+            copied verbatim (git blob 01450afc0769581ef9548569b1214d88ee28cd1a;
+            SHA-256 2bada5ea45c3c63b7f1ea1f88ce9672c9e4f0c42b2c3b7378949084fe55a3066)
+  DMMono-Regular.ttf : 49,744 bytes, SHA-256 55b4c98f123daebb3ed27947ba47b2af00554fc6284d639a540bcef5e6258ad2
+            Font version "1.000; ttfautohint (v1.8.2.53-6de2)"; family "DM Mono",
+            subfamily "Regular", full name "DM Mono Regular", PostScript "DMMono-Regular";
+            OS/2 usWeightClass 400; head.macStyle 0 (not bold).
+  DMMono-Medium.ttf  : 50,360 bytes, SHA-256 fd327daf461db87b44a87def475d251bf03b997f7c07d9680592d75dbbfaad0b
+            Font version "1.000; ttfautohint (v1.8.2.53-6de2)"; nameID 1 family
+            "DM Mono Medium", typographic family (16) "DM Mono", typographic
+            subfamily (17) "Medium", full name "DM Mono Medium",
+            PostScript "DMMono-Medium"; OS/2 usWeightClass 500; head.macStyle 0.
+            Note: upstream DM Mono has no 700 Bold face; Medium (500) is the
+            strongest mono face, and its bold bit is not set, so a Tk "bold"
+            request for family "DM Mono" does not select it by style alone.
+
+Verification: fontTools is not installed in this environment and nothing was
+installed; each file was parsed with a small pure-Python sfnt reader (table
+directory, name, OS/2, head tables). All four files are TrueType-flavoured
+static fonts (sfntVersion 0x00010000, glyf outlines) with no fvar/gvar tables,
+i.e. not variable fonts. Metadata above is from those tables.

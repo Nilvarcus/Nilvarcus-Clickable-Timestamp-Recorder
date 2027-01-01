@@ -6,8 +6,8 @@
 - Enable the OBS WebSocket server.
 - Check host, port, and password via the header ⚙ button (or in `keybinds.json`). A wrong password now shows a red `● OBS auth failed` header and a status-bar hint ("OBS refused the password — click ⚙ to edit") instead of hiding behind the amber dot; it is de-duplicated so repeated retries stay quiet.
 - Confirm the app status changes from connecting to connected.
-- If you clicked **Disconnect**, auto-connect stays paused on purpose until you click **Connect OBS** again.
-- Changing settings via ⚙ reconnects immediately; otherwise restart the app after hand-editing `keybinds.json`.
+- If you clicked **Disconnect**, auto-connect stays paused on purpose until you connect again in **⚙ Settings → OBS**.
+- Save changes in **⚙ Settings → OBS**; saving reconnects when connected or auto-connect is enabled. Restart the app after hand-editing `keybinds.json`.
 
 ## Timer does not start
 
@@ -46,7 +46,7 @@ Creating timestamps needs a running timer: an active OBS recording **or** the in
 
 ## Microphone is missing
 
-- Click **Refresh** beside the microphone selector.
+- In **⚙ Settings → General**, click **Refresh** beside the microphone selector.
 - Select the explicit physical input instead of **System default**.
 - Confirm Windows microphone privacy permissions allow desktop apps to record.
 - Close applications that exclusively hold the microphone.

@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import colorchooser, filedialog, messagebox
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox
 
 import customtkinter as ctk
 from pynput import keyboard, mouse
@@ -46,6 +46,22 @@ from timestamp_audio import (
 )
 from timestamp_obs import OBSManager
 from timestamp_screenshot import ScreenshotError, capture_to_path
+from ui_theme import (
+    Theme,
+    apply_button_style,
+    apply_focus,
+    apply_input_style,
+    attach_hover_text_color,
+    button_kwargs,
+    checkbox_kwargs,
+    contrast_text_color,
+    ensure_bundled_fonts,
+    input_kwargs,
+    option_menu_kwargs,
+    progressbar_kwargs,
+    scrollable_kwargs,
+    sync_tab_buttons,
+)
 
 
 def recording_display_name(output_path: object) -> str | None:
@@ -80,42 +96,18 @@ def elide_middle(text: str, max_chars: int) -> str:
     return text[: max_chars - 1 - half] + "…" + text[-half:]
 
 
-class Theme:
-    BG_DARKEST = "#0A0A0A"
-    BG_SURFACE = "#141414"
-    BG_ENTRY = "#1A1A1A"
-    CRIMSON = "#DC143C"
-    CRIMSON_HOVER = "#B8112F"
-    GREEN = "#00E676"
-    GREEN_HOVER = "#00C853"
-    BLUE = "#448AFF"
-    BLUE_HOVER = "#2962FF"
-    RED = "#FF5252"
-    RED_HOVER = "#D32F2F"
-    AMBER = "#FFAB00"
-    GREY = "#616161"
-    GREY_HOVER = "#424242"
-    VIOLET = "#AB47BC"
-    VIOLET_HOVER = "#8E24AA"
-    TEXT_DIM = "#AAAAAA"
-    TEXT_BRIGHT = "#FFFFFF"
-    BTN_SURFACE = "#1C1C1E"
-    BTN_SURFACE_HOVER = "#2C2C2E"
-    DIVIDER = "#2A2A2A"
-    FONT_FAMILY = "Segoe UI"
-    FONT_TITLE = (FONT_FAMILY, 16, "bold")
-    FONT_SUBTITLE = (FONT_FAMILY, 13, "bold")
-    FONT_BODY = (FONT_FAMILY, 12)
-    FONT_ROW = (FONT_FAMILY, 11)
-    FONT_SMALL = (FONT_FAMILY, 10)
-    FONT_BUTTON = (FONT_FAMILY, 12, "bold")
-    FONT_BUTTON_SMALL = (FONT_FAMILY, 11)
-
-
 def get_base_path() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
+
+
+# File-picker filter for relinking a moved video. "All files" stays last so a
+# recorder container the app never heard of can still be selected.
+VIDEO_FILE_TYPES = [
+    ("Video files", "*.mp4 *.mkv *.mov *.flv *.avi *.ts *.m4v *.webm"),
+    ("All files", "*.*"),
+]
 
 
 # Mouse buttons pynput reports as "x1" (mouse 4) and "x2" (mouse 5), plus
@@ -131,7 +123,7 @@ DEFAULT_TAGS = [
     {"name": "bug", "color": "#FFAB00"},
     {"name": "idea", "color": "#448AFF"},
 ]
-TAG_COLOR_FALLBACK = Theme.GREY
+TAG_COLOR_FALLBACK = Theme.BORDER_STRONG
 
 # The output-folder path is shown elided in the settings row so long paths
 # cannot push the Browse/Hotkey controls out of the window.
@@ -141,6 +133,8 @@ FOLDER_LABEL_MAX_CHARS = 40
 # plus a "+N" overflow chip; long labels get middle-elided.
 ROW_TAG_CHIPS = 3
 ROW_LABEL_MAX_CHARS = 34
+ROW_LABEL_MIN_CHARS = 8
+ROW_MAIN_MIN_CHARS = 12
 
 # Mouse-wheel scroll granularity for the timestamp list, in pixels per
 # yscrollincrement unit. CTk's Windows wheel handler scrolls int(delta/6)
@@ -160,11 +154,14 @@ KEY_REPEAT_GUARD_SECONDS = 0.3
 
 class TimestampApp:
     def __init__(self, root: ctk.CTk):
+        # Register bundled Inter/DM Mono and resolve font tokens before any
+        # widget is built. Importing ui_theme stays side-effect-free.
+        ensure_bundled_fonts()
         self.root = root
         self.root.title("Nilvarcus Clickable Timestamp Recorder")
         self.root.geometry("720x560")
         self.root.minsize(600, 460)
-        self.root.configure(fg_color=Theme.BG_DARKEST)
+        self.root.configure(fg_color=Theme.BG_WINDOW)
         self.root.grid_columnconfigure(0, weight=1)
         self.root.grid_rowconfigure(2, weight=1)
 
@@ -188,10 +185,14 @@ class TimestampApp:
         # ⏩ click can close it instead of piling up windows. Only processes
         # launched here are tracked — players the user opened are never touched.
         self._footage_process = None
+        # Last folder used to relink a moved video this app run, so the next
+        # missing-video picker opens where the previous one did.
+        self._relink_dir: str | None = None
         self.timestamp_key = (
             self.config.get("keybinds", {}).get("mark_time") or "f15"
         )
         self.saved_device = self.config.get("audio_device")
+        self.selected_device = self.saved_device
         self.saved_project_name = self.config.get("project_name", "")
         self.recent_projects = sanitize_recent_projects(
             self.config.get("recent_projects")
@@ -243,7 +244,9 @@ class TimestampApp:
         self._edit_dialog: TimestampEditDialog | None = None
         self._manual_dialog: ManualTimestampDialog | None = None
         self._tag_dialog: TagManagerDialog | None = None
-        self._obs_settings_dialog = None
+        self._settings_dialog = None
+        self._obs_display = ("■ OBS disconnected", Theme.RED, "Connect OBS")
+        self._capture_generation = 0
         self._overlay_stack: list = []
         self._obs_last_failure_reason: str | None = None
         self._filter_text: str = ""
@@ -416,9 +419,16 @@ class TimestampApp:
         self._create_footer()
 
     def _create_header(self) -> None:
-        """Single-row header: REC · clock · OBS status · Tags · Connect."""
-        header = ctk.CTkFrame(self.root, fg_color=Theme.BG_SURFACE, corner_radius=12)
+        """Single-row header with recording state, OBS status, and controls."""
+        header = ctk.CTkFrame(
+            self.root, fg_color=Theme.BG_SURFACE, corner_radius=Theme.RADIUS_PANEL
+        )
         header.grid(row=0, column=0, padx=14, pady=(14, 6), sticky="ew")
+        # A 1 px rule at the bottom edge; placed so it does not change the
+        # header's grid metrics.
+        tk.Frame(
+            header, bg=Theme.DIVIDER, height=1, bd=0, highlightthickness=0
+        ).place(relx=0, rely=1.0, relwidth=1, anchor="sw")
         # Column 0 stays empty and takes the full stretch, acting as a left
         # spacer so every control below remains right-aligned.
         header.grid_columnconfigure(0, weight=1)
@@ -426,7 +436,7 @@ class TimestampApp:
         self.rec_indicator_label = ctk.CTkLabel(
             header,
             text="",
-            font=(Theme.FONT_FAMILY, 11, "bold"),
+            font=Theme.FONT_SUBTITLE,
             text_color=Theme.GREEN,
         )
         self.rec_indicator_label.grid(row=0, column=1, padx=(0, 10), pady=8, sticky="e")
@@ -434,13 +444,13 @@ class TimestampApp:
         self.clock_label = ctk.CTkLabel(
             header,
             text="00:00:00",
-            font=(Theme.FONT_FAMILY, 18, "bold"),
-            text_color=Theme.CRIMSON,
+            font=Theme.FONT_TIMER,
+            text_color=Theme.TEXT_BRIGHT,
         )
         self.clock_label.grid(row=0, column=2, padx=(0, 12), pady=8, sticky="e")
 
         self.obs_status_label = ctk.CTkLabel(
-            header, text="● OBS disconnected", font=Theme.FONT_SMALL, text_color=Theme.RED
+            header, text="■ OBS disconnected", font=Theme.FONT_SMALL, text_color=Theme.RED
         )
         self.obs_status_label.grid(row=0, column=3, padx=(0, 10), pady=8, sticky="e")
 
@@ -449,46 +459,32 @@ class TimestampApp:
             text="🏷 Tags",
             width=64,
             height=26,
-            font=Theme.FONT_SMALL,
-            fg_color=Theme.BTN_SURFACE,
-            hover_color=Theme.BTN_SURFACE_HOVER,
+            font=Theme.FONT_BUTTON_SMALL,
             command=lambda: self._open_tag_manager(),
+            **button_kwargs("secondary"),
         )
         self.tags_manage_button.grid(row=0, column=4, padx=(0, 6), pady=6, sticky="e")
 
         self.obs_settings_button = ctk.CTkButton(
             header,
-            text="⚙",
-            width=28,
+            text="⚙ Settings",
+            width=80,
             height=26,
-            font=Theme.FONT_SMALL,
-            fg_color=Theme.BTN_SURFACE,
-            hover_color=Theme.BTN_SURFACE_HOVER,
-            command=self._open_obs_settings,
+            font=Theme.FONT_BUTTON_SMALL,
+            command=self._open_settings,
+            **button_kwargs("secondary"),
         )
         self.obs_settings_button.grid(row=0, column=5, padx=(0, 6), pady=6, sticky="e")
 
-        self.obs_connect_button = ctk.CTkButton(
-            header,
-            text="Connect OBS",
-            width=100,
-            height=26,
-            font=Theme.FONT_SMALL,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
-            command=self._toggle_obs_connection,
-        )
-        self.obs_connect_button.grid(row=0, column=6, padx=(0, 14), pady=6, sticky="e")
-
     def _create_controls(self) -> None:
-        """Settings in two dense rows: project, then mic/folder/hotkey."""
-        controls = ctk.CTkFrame(self.root, fg_color="transparent")
+        """Project entry and recent-project selector."""
+        controls = ctk.CTkFrame(self.root, fg_color="transparent", corner_radius=0)
         controls.grid(row=1, column=0, padx=14, pady=(0, 4), sticky="ew")
         controls.grid_columnconfigure(0, weight=1)
 
         # Row 1: project name (clicking the field offers recent projects;
         # typing stays normal).
-        row_a = ctk.CTkFrame(controls, fg_color="transparent")
+        row_a = ctk.CTkFrame(controls, fg_color="transparent", corner_radius=0)
         row_a.grid(row=0, column=0, sticky="ew", pady=(0, 3))
         row_a.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
@@ -502,7 +498,9 @@ class TimestampApp:
             placeholder_text="Enter project name before recording",
             font=Theme.FONT_BODY,
             height=28,
+            **input_kwargs(),
         )
+        apply_input_style(self.project_name_entry)
         self.project_name_entry.grid(row=0, column=1, padx=0, pady=3, sticky="ew")
         self.project_name_entry.bind("<Button-1>", self._on_project_entry_click)
         self.project_name_entry.bind("<Key>", lambda _event: self._close_recent_popup())
@@ -514,84 +512,36 @@ class TimestampApp:
             height=28,
             font=Theme.FONT_BUTTON,
             command=self._set_project,
+            **button_kwargs("primary"),
         ).grid(row=0, column=2, padx=(6, 0), pady=3)
 
-        # Row 2: microphone · output folder · timestamp hotkey.
-        row_b = ctk.CTkFrame(controls, fg_color="transparent")
-        row_b.grid(row=1, column=0, sticky="ew")
-        row_b.grid_columnconfigure(3, weight=1)
-        ctk.CTkLabel(
-            row_b, text="Mic", font=Theme.FONT_SMALL,
-            text_color=Theme.TEXT_DIM, anchor="w",
-        ).grid(row=0, column=0, padx=(0, 6), pady=3, sticky="w")
-        self.device_var = tk.StringVar(value="System default")
-        self.device_menu = ctk.CTkOptionMenu(
-            row_b,
-            variable=self.device_var,
-            values=["System default"],
-            font=Theme.FONT_BODY,
-            height=28,
-            dynamic_resizing=False,
-        )
-        self.device_menu.grid(row=0, column=1, pady=3, sticky="w")
-        ctk.CTkButton(
-            row_b,
-            text="Refresh",
-            width=66,
-            height=28,
-            font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
-            command=self._refresh_devices,
-        ).grid(row=0, column=2, padx=(6, 10), pady=3)
-        self.folder_label = ctk.CTkLabel(
-            row_b,
-            text=elide_middle(self.output_folder, FOLDER_LABEL_MAX_CHARS),
-            font=Theme.FONT_SMALL,
-            text_color=Theme.TEXT_DIM,
-            anchor="w",
-        )
-        self.folder_label.grid(row=0, column=3, padx=(0, 6), pady=3, sticky="ew")
-        ctk.CTkButton(
-            row_b,
-            text="Browse",
-            width=66,
-            height=28,
-            font=Theme.FONT_BUTTON,
-            command=self._choose_output_folder,
-        ).grid(row=0, column=4, padx=(0, 10), pady=3)
-        ctk.CTkLabel(
-            row_b, text="Hotkey", font=Theme.FONT_SMALL,
-            text_color=Theme.TEXT_DIM, anchor="w",
-        ).grid(row=0, column=5, padx=(0, 6), pady=3, sticky="w")
-        self.hotkey_button = ctk.CTkButton(
-            row_b,
-            text=self._hotkey_display(self.timestamp_key),
-            width=104,
-            height=28,
-            font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
-            command=self._change_timestamp_key,
-        )
-        self.hotkey_button.grid(row=0, column=6, pady=3, sticky="e")
-
     def _create_timestamp_list(self) -> None:
-        list_frame = ctk.CTkFrame(self.root, fg_color=Theme.BG_SURFACE, corner_radius=12)
+        list_frame = ctk.CTkFrame(
+            self.root, fg_color=Theme.BG_SURFACE, corner_radius=Theme.RADIUS_PANEL
+        )
         list_frame.grid(row=2, column=0, padx=14, pady=6, sticky="nsew")
         list_frame.grid_columnconfigure(0, weight=1)
         list_frame.grid_rowconfigure(1, weight=1)
 
-        # Compact toolbar: filter on the left, three controls on the right.
-        toolbar = ctk.CTkFrame(list_frame, fg_color="transparent")
+        # Search and missing-audio filter above compact session actions.
+        toolbar = ctk.CTkFrame(list_frame, fg_color="transparent", corner_radius=0)
         toolbar.grid(row=0, column=0, padx=10, pady=(8, 6), sticky="ew")
         toolbar.grid_columnconfigure(0, weight=1)
-        filter_frame = ctk.CTkFrame(toolbar, fg_color="transparent")
-        filter_frame.grid(row=0, column=0, sticky="w")
+        filter_frame = ctk.CTkFrame(toolbar, fg_color="transparent", corner_radius=0)
+        filter_frame.grid(row=0, column=0, columnspan=5, sticky="ew")
         ctk.CTkLabel(filter_frame, text="🔍", font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM).pack(side="left", padx=(0, 4))
         self._filter_var = tk.StringVar(value="")
-        self.filter_entry = ctk.CTkEntry(filter_frame, textvariable=self._filter_var, placeholder_text="Filter by label, tag, time…", font=Theme.FONT_SMALL, height=26, width=200)
-        self.filter_entry.pack(side="left")
+        self.filter_entry = ctk.CTkEntry(
+            filter_frame,
+            textvariable=self._filter_var,
+            placeholder_text="Filter by label, tag, time…",
+            font=Theme.FONT_SMALL,
+            height=26,
+            width=200,
+            **input_kwargs(),
+        )
+        apply_input_style(self.filter_entry)
+        self.filter_entry.pack(side="left", fill="x", expand=True)
         self.filter_entry.bind("<KeyRelease>", lambda _e: self._on_filter_change())
         self.filter_entry.bind("<Escape>", lambda _e: self._clear_filter())
         # "Missing audio" toggle: when checked, the list shows only replay
@@ -605,7 +555,9 @@ class TimestampApp:
             checkbox_width=16,
             checkbox_height=16,
             command=self._on_missing_audio_toggle,
+            **checkbox_kwargs(),
         )
+        apply_focus(self.missing_audio_checkbox)
         self.missing_audio_checkbox.pack(side="left", padx=(8, 0))
         self.timer_toggle_button = ctk.CTkButton(
             toolbar,
@@ -613,24 +565,22 @@ class TimestampApp:
             width=104,
             height=28,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREEN,
-            hover_color=Theme.GREEN_HOVER,
             command=self._toggle_timer,
             state="disabled",
+            **button_kwargs("secondary", enabled=False),
         )
-        self.timer_toggle_button.grid(row=0, column=1, padx=(8, 4), sticky="e")
+        self.timer_toggle_button.grid(row=1, column=0, padx=(0, 4), pady=(6, 0), sticky="e")
         self.pause_button = ctk.CTkButton(
             toolbar,
             text="⏸ Pause",
             width=80,
             height=28,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
             command=self._toggle_pause,
             state="disabled",
+            **button_kwargs("secondary", enabled=False),
         )
-        self.pause_button.grid(row=0, column=2, padx=(0, 4), sticky="e")
+        self.pause_button.grid(row=1, column=1, padx=(0, 4), pady=(6, 0), sticky="e")
         self.pause_button.grid_remove()
         self.new_timestamp_button = ctk.CTkButton(
             toolbar,
@@ -638,12 +588,11 @@ class TimestampApp:
             width=186,
             height=28,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.CRIMSON,
-            hover_color=Theme.CRIMSON_HOVER,
             command=self.create_timestamp,
             state="disabled",
+            **button_kwargs("primary", enabled=False),
         )
-        self.new_timestamp_button.grid(row=0, column=3, padx=4, sticky="e")
+        self.new_timestamp_button.grid(row=1, column=2, padx=4, pady=(6, 0), sticky="e")
 
         self.manual_timestamp_button = ctk.CTkButton(
             toolbar,
@@ -651,15 +600,17 @@ class TimestampApp:
             width=84,
             height=28,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
             command=self._open_manual_dialog,
             state="disabled",
+            **button_kwargs("secondary", enabled=False),
         )
-        self.manual_timestamp_button.grid(row=0, column=4, padx=(4, 0), sticky="e")
+        self.manual_timestamp_button.grid(row=1, column=3, padx=(4, 0), pady=(6, 0), sticky="e")
 
         self.timestamp_list = ctk.CTkScrollableFrame(
-            list_frame, fg_color=Theme.BG_ENTRY, corner_radius=8
+            list_frame,
+            border_width=1,
+            border_color=Theme.DIVIDER,
+            **scrollable_kwargs(fg_color=Theme.BG_WINDOW),
         )
         self.timestamp_list.grid(row=1, column=0, padx=10, pady=(0, 10), sticky="nsew")
         self.timestamp_list.grid_columnconfigure(0, weight=1)
@@ -676,7 +627,7 @@ class TimestampApp:
                 pass
 
     def _create_footer(self) -> None:
-        footer = ctk.CTkFrame(self.root, fg_color="transparent")
+        footer = ctk.CTkFrame(self.root, fg_color="transparent", corner_radius=0)
         footer.grid(row=3, column=0, padx=16, pady=(0, 14), sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
         self.status_label = ctk.CTkLabel(
@@ -690,7 +641,7 @@ class TimestampApp:
 
         # Live microphone level meter, shown only while a recording runs so
         # the user can immediately see whether any input is coming through.
-        self.mic_meter_frame = ctk.CTkFrame(footer, fg_color="transparent")
+        self.mic_meter_frame = ctk.CTkFrame(footer, fg_color="transparent", corner_radius=0)
         self.mic_meter_frame.grid(row=0, column=1, padx=(12, 0), sticky="e")
         ctk.CTkLabel(
             self.mic_meter_frame,
@@ -702,8 +653,7 @@ class TimestampApp:
             self.mic_meter_frame,
             width=120,
             height=10,
-            fg_color=Theme.BG_ENTRY,
-            progress_color=Theme.GREEN,
+            **progressbar_kwargs(),
         )
         self.mic_meter_bar.set(0)
         self.mic_meter_bar.pack(side="left", padx=(6, 0))
@@ -787,38 +737,49 @@ class TimestampApp:
             devices = AudioRecorder.list_devices()
             self.device_choices = {name: index for index, name in devices}
             names = list(self.device_choices) or ["System default"]
-            self.device_menu.configure(values=names)
-
-            saved_name = next(
-                (name for name, index in self.device_choices.items() if index == self.saved_device),
-                names[0],
+            self.selected_device = next(
+                (index for index in self.device_choices.values() if index == self.selected_device),
+                self.device_choices.get(names[0]),
             )
-            self.device_var.set(saved_name)
+            self._refresh_settings_view()
             self._set_status(f"Found {len(devices) - 1} microphone device(s).")
         except AudioError as exc:
             self.device_choices = {"System default": None}
-            self.device_menu.configure(values=["System default"])
-            self.device_var.set("System default")
+            self.selected_device = None
+            self._refresh_settings_view()
             self._set_status(str(exc), Theme.AMBER)
 
     def _selected_device_index(self) -> int | None:
-        return self.device_choices.get(self.device_var.get())
+        return self.selected_device
+
+    def _select_device(self, name: str) -> None:
+        self.selected_device = self.device_choices.get(name)
+        self.saved_device = self.selected_device
+        self._save_config()
+
+    def _refresh_settings_view(self) -> None:
+        dialog = self._settings_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.refresh_general()
 
     def _change_timestamp_key(self) -> None:
         if self._capturing_key:
             return
         self._capturing_key = True
+        self._capture_generation += 1
+        generation = self._capture_generation
         self._pressed_keys.clear()
-        self.hotkey_button.configure(
-            text="Press a key or mouse button… (Esc cancels)", state="disabled"
-        )
+        self._refresh_settings_view()
         unknown_notified = False
 
         def on_capture(key):
             nonlocal unknown_notified
             key_string = self._key_string(key)
             if key_string == "esc":
-                self.root.after(0, lambda: self._finish_key_capture(None))
+                # Let the overlay handle the same Escape keypress first; a
+                # delayed fallback also cancels when the app lacks focus.
+                self.root.after(0, lambda: self.root.after(
+                    150, lambda: self._finish_key_capture(None, generation)))
                 return False
             if key_string in ("unknown", "ctrl", "shift", "alt", "cmd"):
                 if key_string == "unknown" and not unknown_notified:
@@ -831,7 +792,7 @@ class TimestampApp:
                         ),
                     )
                 return
-            self.root.after(0, lambda value=key_string: self._finish_key_capture(value))
+            self.root.after(0, lambda value=key_string: self._finish_key_capture(value, generation))
             return False
 
         def on_capture_mouse(x, y, button, pressed):
@@ -840,7 +801,7 @@ class TimestampApp:
             name = self._key_string(button)
             if name not in MOUSE_HOTKEYS:
                 return
-            self.root.after(0, lambda value=name: self._finish_key_capture(value))
+            self.root.after(0, lambda value=name: self._finish_key_capture(value, generation))
             return False
 
         self._key_capture_listener = keyboard.Listener(on_press=on_capture)
@@ -851,7 +812,10 @@ class TimestampApp:
         self._mouse_capture_listener.daemon = True
         self._mouse_capture_listener.start()
 
-    def _finish_key_capture(self, key_string: str | None) -> None:
+    def _finish_key_capture(self, key_string: str | None, generation: int | None = None) -> None:
+        if not self._capturing_key or (generation is not None and generation != self._capture_generation):
+            return
+        self._capture_generation += 1
         for listener in (self._key_capture_listener, self._mouse_capture_listener):
             if listener and listener.running:
                 listener.stop()
@@ -863,16 +827,14 @@ class TimestampApp:
             self.timestamp_key = key_string
             self._save_config()
             display = self._hotkey_display(key_string)
-            self.hotkey_button.configure(text=display, state="normal")
             self.new_timestamp_button.configure(
                 text=f"＋ New timestamp [{display}]"
             )
             self._set_status(f"Timestamp hotkey changed to {display}.", Theme.GREEN)
         else:
-            self.hotkey_button.configure(
-                text=self._hotkey_display(self.timestamp_key), state="normal"
-            )
             self._set_status("Timestamp hotkey change cancelled.")
+        self._refresh_settings_view()
+        self._schedule_list_refresh()
 
     def _set_project(self) -> None:
         if self.recorder.active:
@@ -921,7 +883,7 @@ class TimestampApp:
         self._schedule_list_refresh()
         self._update_action_state()
         self._set_status(
-            f"Project '{project_name}' ready. Start recording in OBS.", Theme.BLUE
+            f"Project '{project_name}' ready. Start recording in OBS.", Theme.TEXT_SECONDARY
         )
 
         # If OBS was already recording when the project was selected, begin
@@ -950,9 +912,7 @@ class TimestampApp:
             self.session.flush_markdown()
         self.output_folder = chosen
         self.session = None
-        self.folder_label.configure(
-            text=elide_middle(chosen, FOLDER_LABEL_MAX_CHARS)
-        )
+        self._refresh_settings_view()
         self._save_config()
         self._schedule_list_refresh()
         self._update_action_state()
@@ -973,7 +933,11 @@ class TimestampApp:
             return
         popup = ctk.CTkToplevel(self.root)
         popup.wm_overrideredirect(True)
-        popup.configure(fg_color=Theme.BG_SURFACE, corner_radius=10)
+        popup.configure(
+            fg_color=Theme.BG_SURFACE,
+            highlightthickness=1,
+            highlightbackground=Theme.DIVIDER,
+        )
         self._render_recent_rows(popup)
         self._place_recent_popup(popup)
 
@@ -1007,7 +971,7 @@ class TimestampApp:
             name = str(entry.get("name", ""))
             folder = str(entry.get("output_folder", ""))
             text, color = self._recent_row_text(entry)
-            row = ctk.CTkFrame(popup, fg_color="transparent")
+            row = ctk.CTkFrame(popup, fg_color="transparent", corner_radius=0)
             row.pack(fill="x", padx=8, pady=2)
             row.grid_columnconfigure(0, weight=1)
             ctk.CTkButton(
@@ -1015,10 +979,14 @@ class TimestampApp:
                 text=text,
                 anchor="w",
                 height=34,
+                corner_radius=Theme.RADIUS_CONTROL,
+                border_width=1,
+                border_color=Theme.DIVIDER,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BG_ENTRY,
+                fg_color=Theme.BG_PANEL_RAISED,
                 hover_color=Theme.BTN_SURFACE_HOVER,
                 text_color=color,
+                text_color_disabled=Theme.TEXT_DISABLED,
                 command=lambda n=name, f=folder: self._load_recent_project(n, f),
             ).grid(row=0, column=0, sticky="ew")
             ctk.CTkButton(
@@ -1027,22 +995,20 @@ class TimestampApp:
                 width=34,
                 height=34,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BG_ENTRY,
-                hover_color=Theme.BTN_SURFACE_HOVER,
-                text_color=Theme.TEXT_DIM,
                 command=lambda e=dict(entry): self._rename_recent_project(e),
+                **button_kwargs("secondary"),
             ).grid(row=0, column=1, padx=(4, 0))
-            ctk.CTkButton(
+            delete_button = ctk.CTkButton(
                 row,
                 text="\U0001F5D1",
                 width=34,
                 height=34,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BG_ENTRY,
-                hover_color=Theme.CRIMSON_HOVER,
-                text_color=Theme.TEXT_DIM,
                 command=lambda e=dict(entry): self._delete_recent_project(e),
-            ).grid(row=0, column=2, padx=(4, 0))
+                **button_kwargs("destructive"),
+            )
+            attach_hover_text_color(delete_button, Theme.RED, Theme.ON_ACCENT)
+            delete_button.grid(row=0, column=2, padx=(4, 0))
 
     def _recent_row_text(self, entry: dict) -> tuple[str, str]:
         """Return (row text, text color) for one recent-project row.
@@ -1164,7 +1130,7 @@ class TimestampApp:
         # Base is parent of the project folder for future _set_project joins.
         base = os.path.dirname(project_folder) if project_folder else output_folder
         self.output_folder = base
-        self.folder_label.configure(text=elide_middle(base, FOLDER_LABEL_MAX_CHARS))
+        self._refresh_settings_view()
         self.project_name_var.set(name)
         self._set_project()
 
@@ -1225,7 +1191,7 @@ class TimestampApp:
             status_note = "Folder was already gone; removed the stale entry only."
         self.recent_projects = remove_recent_project(self.recent_projects, name, stored)
         self._save_config()
-        self._set_status(f'Deleted "{name}". {status_note}', Theme.CRIMSON)
+        self._set_status(f'Deleted "{name}". {status_note}', Theme.GREEN)
         self._refresh_recent_popup()
 
     def _rename_recent_project(self, entry: dict) -> None:
@@ -1269,7 +1235,7 @@ class TimestampApp:
                     updated.append(dict(e))
             self.recent_projects = sanitize_recent_projects(updated)
             self._save_config()
-            self._set_status(f'Renamed "{name}" → "{new_name}" (folder was missing, only list updated).', Theme.BLUE)
+            self._set_status(f'Renamed "{name}" → "{new_name}" (folder was missing, only list updated).', Theme.TEXT_SECONDARY)
             self._refresh_recent_popup()
             return
         parent_dir = os.path.dirname(os.path.abspath(folder))
@@ -1350,7 +1316,7 @@ class TimestampApp:
         self._set_status(
             f"Timestamp {format_entry_ref(entry)} created at "
             f"{format_elapsed_display(entry.elapsed_seconds)}. Click it to record.",
-            Theme.BLUE,
+            Theme.TEXT_SECONDARY,
         )
         self._capture_screenshot_for_entry(entry)
 
@@ -1369,7 +1335,7 @@ class TimestampApp:
             self._schedule_list_refresh()
             self._set_status(
                 f"Timer stopped for '{self.session.project_name}'. Project session locked.",
-                Theme.BLUE,
+                Theme.TEXT_SECONDARY,
             )
         else:
             self.session.start_timer()
@@ -1486,7 +1452,7 @@ class TimestampApp:
             return
 
         self._schedule_list_refresh()
-        self._set_status(f"Playing {os.path.basename(path)}.", Theme.BLUE)
+        self._set_status(f"Playing {os.path.basename(path)}.", Theme.TEXT_SECONDARY)
         if self._playback_job:
             self.root.after_cancel(self._playback_job)
         self._playback_job = self.root.after(
@@ -1653,7 +1619,7 @@ class TimestampApp:
         except AudioError as exc:
             self._set_status(str(exc), Theme.RED)
             return
-        self._set_status(f"Playing {os.path.basename(path)}.", Theme.BLUE)
+        self._set_status(f"Playing {os.path.basename(path)}.", Theme.TEXT_SECONDARY)
         if on_state_change:
             on_state_change()
         self._schedule_list_refresh()
@@ -1784,7 +1750,7 @@ class TimestampApp:
         message = f"Deleted {os.path.basename(str(removed.get('file') or 'take'))}."
         if entry.status == "pending":
             message += " Timestamp has no audio left — click it to record again."
-        self._set_status(message, Theme.BLUE)
+        self._set_status(message, Theme.GREEN)
 
     def _delete_timestamp(self, entry_id: int) -> None:
         if not self.session:
@@ -1862,6 +1828,91 @@ class TimestampApp:
             return False
         return True
 
+    def _locate_missing_video(
+        self,
+        missing_path: str,
+        kind_label: str,
+        *,
+        recording_number: int | None = None,
+        replay_entry_id: int | None = None,
+    ) -> tuple[str | None, str]:
+        """Resolve a video path, offering the file picker when it is gone.
+
+        Returns ``(path, note)``: the existing path with an empty note when
+        nothing had to happen, the picked path plus a relink summary when the
+        user relocated a moved file, or ``(None, "")`` when the picker was
+        cancelled or the pick could not be stored (the status bar already
+        explains why). Relinking is permanent — the new path lands in
+        session.json, and the regenerated log names the segment with the
+        video's file name.
+
+        One pick also repairs the rest of a moved OBS folder: every other
+        still-missing segment/replay whose file name exists in the picked
+        file's folder is relinked in the same step (see
+        ``TimestampSession.relink_missing_videos``).
+        """
+        if not self.session:
+            return None, ""
+        path = str(missing_path or "").strip()
+        if not path:
+            return None, ""
+        if os.path.isfile(path):
+            return path, ""
+
+        self._set_status(
+            f"{kind_label} not found: {path} — choose its new location.",
+            Theme.AMBER,
+        )
+        # Open where the file used to live; when that whole folder moved,
+        # reuse the previous pick's folder, then the project folder.
+        initial_dir = os.path.dirname(path)
+        if not os.path.isdir(initial_dir):
+            fallback = self._relink_dir or self.session.output_dir
+            initial_dir = fallback if os.path.isdir(fallback) else ""
+        dialog_options = {
+            "parent": self.root,
+            "title": f"Locate {kind_label.lower()}",
+            "initialfile": os.path.basename(path),
+            "filetypes": VIDEO_FILE_TYPES,
+        }
+        if initial_dir:
+            dialog_options["initialdir"] = initial_dir
+        try:
+            chosen = filedialog.askopenfilename(**dialog_options)
+        except tk.TclError:
+            chosen = ""
+        if not chosen:
+            self._set_status(f"{kind_label} not found: {path}", Theme.RED)
+            return None, ""
+
+        picked = os.path.normpath(os.path.abspath(str(chosen)))
+        selected_dir = os.path.dirname(picked)
+        self._relink_dir = selected_dir
+        changed = False
+        try:
+            if recording_number is not None:
+                changed = self.session.relink_recording_video(
+                    recording_number, picked
+                )
+            elif replay_entry_id is not None:
+                changed = self.session.relink_replay_video(replay_entry_id, picked)
+        except (ValueError, OSError) as exc:
+            self._set_status(str(exc), Theme.RED)
+            return None, ""
+
+        relinked, still_missing = self.session.relink_missing_videos(selected_dir)
+        self.session.flush_markdown()
+        self._schedule_list_refresh()
+        total = (1 if changed else 0) + relinked
+        if not total:
+            # The picked file already matched the stored path (the file came
+            # back to where it was): nothing to announce.
+            return picked, ""
+        note = f"Relinked {total} video(s) to {selected_dir}."
+        if still_missing:
+            note += f" {still_missing} video(s) still missing."
+        return picked, note
+
     def _open_recording_video(self, recording_number: int) -> None:
         """Open a segment's main OBS recording video in the default player."""
         if not self.session:
@@ -1876,13 +1927,19 @@ class TimestampApp:
         )
         if not recording or not recording.path:
             return
-        path = recording.path
-        if not os.path.isfile(path):
-            self._set_status(f"Recording video not found: {path}", Theme.RED)
+        path, note = self._locate_missing_video(
+            recording.path,
+            "Recording video",
+            recording_number=recording.number,
+        )
+        if not path:
             return
         if not self._open_with_default_app(path, "recording"):
             return
-        self._set_status(f"Opened recording {os.path.basename(path)}.", Theme.BLUE)
+        message = f"Opened recording {os.path.basename(path)}."
+        if note:
+            message += " " + note
+        self._set_status(message, Theme.GREEN if note else Theme.TEXT_SECONDARY)
 
     def _footage_player(self) -> tuple[str | None, list[str] | None]:
         """Resolve the seek-capable player for watch-from-here, once.
@@ -1936,7 +1993,9 @@ class TimestampApp:
         seek-capable player installed, opens the video in the default player
         from the start while the offset time is copied to the clipboard so it
         can be pasted into the player's seek field. Mirrors
-        _open_recording_video's file-existence and status handling.
+        _open_recording_video's missing-file handling: a moved video opens
+        the relink picker first (see _locate_missing_video), then the seek
+        uses the new location.
 
         At most one ⏩-launched player window exists at a time: the previously
         launched process is closed before the new one starts. Applies to VLC,
@@ -1948,8 +2007,13 @@ class TimestampApp:
         if not footage:
             return
         path, seconds = footage
-        if not os.path.isfile(path):
-            self._set_status(f"Recording video not found: {path}", Theme.RED)
+        entry = self.session.get(entry_id)
+        path, note = self._locate_missing_video(
+            path,
+            "Recording video",
+            recording_number=(entry.recording_number if entry else None),
+        )
+        if not path:
             return
         player, player_args = self._footage_player()
         if player:
@@ -1971,11 +2035,13 @@ class TimestampApp:
             player_name = (
                 os.path.splitext(os.path.basename(player))[0] or "player"
             )
-            self._set_status(
+            message = (
                 f"Opened {os.path.basename(path)} at "
-                f"{format_elapsed_display(seconds)} ({player_name}).",
-                Theme.BLUE,
+                f"{format_elapsed_display(seconds)} ({player_name})."
             )
+            if note:
+                message += " " + note
+            self._set_status(message, Theme.GREEN if note else Theme.TEXT_SECONDARY)
             return
         # No seek-capable player found: today's default-player behavior, plus
         # the offset on the clipboard so it is never lost.
@@ -1986,12 +2052,14 @@ class TimestampApp:
             self.root.clipboard_append(format_elapsed_display(seconds))
         except tk.TclError:
             pass
-        self._set_status(
+        message = (
             f"Opened {os.path.basename(path)} from the start. Offset "
             f"{format_elapsed_display(seconds)} copied — set playback_settings.player_path"
-            " to mpv or VLC to jump on open.",
-            Theme.AMBER,
+            " to mpv or VLC to jump on open."
         )
+        if note:
+            message += " " + note
+        self._set_status(message, Theme.AMBER)
 
     def _open_replay_video(self, entry_id: int) -> None:
         """Open the OBS replay video of an entry in the default player."""
@@ -2000,15 +2068,19 @@ class TimestampApp:
         entry = self.session.get(entry_id)
         if not entry or not entry.replay_file:
             return
-        path = entry.replay_file
-        if not os.path.isfile(path):
-            self._set_status(f"Replay video not found: {path}", Theme.RED)
+        path, note = self._locate_missing_video(
+            entry.replay_file,
+            "Replay video",
+            replay_entry_id=entry.id,
+        )
+        if not path:
             return
         if not self._open_with_default_app(path, "replay video"):
             return
-        self._set_status(
-            f"Opened replay video {os.path.basename(path)}.", Theme.BLUE
-        )
+        message = f"Opened replay video {os.path.basename(path)}."
+        if note:
+            message += " " + note
+        self._set_status(message, Theme.GREEN if note else Theme.TEXT_SECONDARY)
 
     def _open_screenshot(self, entry_id: int) -> None:
         """Open an entry's context screenshot in the default image viewer."""
@@ -2025,7 +2097,7 @@ class TimestampApp:
         if not self._open_with_default_app(path, "screenshot"):
             return
         self._set_status(
-            f"Opened screenshot {os.path.basename(path)}.", Theme.BLUE
+            f"Opened screenshot {os.path.basename(path)}.", Theme.TEXT_SECONDARY
         )
 
     def _open_manual_dialog(self) -> None:
@@ -2054,7 +2126,7 @@ class TimestampApp:
         self._set_status(
             f"Manual timestamp {format_entry_ref(entry)} created at "
             f"{format_elapsed_display(entry.elapsed_seconds)}.",
-            Theme.BLUE,
+            Theme.TEXT_SECONDARY,
         )
         self._capture_screenshot_for_entry(entry)
         return True
@@ -2414,7 +2486,7 @@ class TimestampApp:
                 if widgets is None:
                     widgets = self._create_header_widgets(recording)
                     self._header_widgets[key] = widgets
-                prefix = "● " if live else ""
+                prefix = "■ " if live else ""
                 suffix = f"   ·   {count} entries" if count else ""
                 rendered = (
                     f"{prefix}{title}{suffix}",
@@ -2530,6 +2602,7 @@ class TimestampApp:
         hover_color: str,
         command,
         state: str = "normal",
+        hover_foreground: str = Theme.TEXT_BRIGHT,
     ) -> tk.Button:
         """Flat one-window stand-in for a small list icon button.
 
@@ -2539,8 +2612,8 @@ class TimestampApp:
         flat tk.Button is a single window with no canvas. Hover shows via
         ``activebackground``, disabled controls dim via ``disabledforeground``
         and, like CTk's canvas buttons, never take keyboard focus. The dark
-        palette is static (the app locks Dark mode), so hard-coded colors are
-        safe. Square corners are the accepted visual trade-off.
+        palette is static (the app locks Dark mode), so token colors are safe.
+        Square corners are the accepted visual trade-off.
 
         Size comes from the glyph plus small padx/pady instead of explicit
         width/height: those tk options are font-dependent (average character
@@ -2556,11 +2629,11 @@ class TimestampApp:
             bd=0,
             relief="flat",
             highlightthickness=0,
-            bg=Theme.BTN_SURFACE,
+            bg=Theme.BG_PANEL_RAISED,
             fg=Theme.TEXT_BRIGHT,
             activebackground=hover_color,
-            activeforeground=Theme.TEXT_BRIGHT,
-            disabledforeground=Theme.TEXT_DIM,
+            activeforeground=hover_foreground,
+            disabledforeground=Theme.TEXT_DISABLED,
             cursor="hand2",
             state=state,
             command=command,
@@ -2590,18 +2663,30 @@ class TimestampApp:
             bd=0,
             highlightthickness=0,
         )
-        row_frame.grid_columnconfigure(2, weight=1)
+        row_frame.grid_columnconfigure(3, weight=1)
+
+        # Reserve a fixed 2 px leading strip on every row so replay rows can
+        # show their identity rule without shifting any other row's contents.
+        leading_strip = tk.Frame(
+            row_frame,
+            bg=(Theme.VIOLET if entry.kind == "replay" else Theme.BG_ENTRY),
+            width=2,
+            bd=0,
+            highlightthickness=0,
+            takefocus=0,
+        )
+        leading_strip.grid(row=0, column=0, sticky="ns")
 
         dot = tk.Label(
             row_frame,
-            text="●",
+            text="■",
             font=Theme.FONT_SMALL,
             anchor="e",
             bg=Theme.BG_ENTRY,
             fg=Theme.TEXT_DIM,
             takefocus=0,
         )
-        dot.grid(row=0, column=0, padx=(8, 3), pady=4, sticky="ns")
+        dot.grid(row=0, column=1, padx=(6, 3), pady=4, sticky="ns")
 
         main_label = tk.Label(
             row_frame,
@@ -2612,17 +2697,17 @@ class TimestampApp:
             fg=Theme.TEXT_DIM,
             takefocus=0,
         )
-        main_label.grid(row=0, column=1, padx=(0, 8), pady=4, sticky="w")
+        main_label.grid(row=0, column=2, padx=(0, 8), pady=4, sticky="w")
 
         meta_frame = tk.Frame(
             row_frame, bg=Theme.BG_ENTRY, bd=0, highlightthickness=0, height=0
         )
-        meta_frame.grid(row=0, column=2, padx=0, pady=4, sticky="ew")
+        meta_frame.grid(row=0, column=3, padx=0, pady=4, sticky="ew")
 
         actions = tk.Frame(
             row_frame, bg=Theme.BG_ENTRY, bd=0, highlightthickness=0
         )
-        actions.grid(row=0, column=3, padx=(2, 6), pady=3, sticky="e")
+        actions.grid(row=0, column=4, padx=(2, 6), pady=3, sticky="e")
         next_action_column = 0
         shot_button = None
         take_button = None
@@ -2653,7 +2738,7 @@ class TimestampApp:
             shot_button = self._flat_icon_button(
                 actions,
                 "📷",
-                Theme.BLUE_HOVER,
+                Theme.BTN_SURFACE_HOVER,
                 lambda entry_id=entry_id: self._open_screenshot(entry_id),
                 state="normal" if entry.screenshot_file else "disabled",
             )
@@ -2666,7 +2751,7 @@ class TimestampApp:
             footage_button = self._flat_icon_button(
                 actions,
                 "⏩",
-                Theme.GREEN_HOVER,
+                Theme.BTN_SURFACE_HOVER,
                 lambda entry_id=entry_id: self._open_footage_at(entry_id),
                 state="disabled",
             )
@@ -2694,27 +2779,34 @@ class TimestampApp:
             "✕",
             Theme.RED_HOVER,
             lambda entry_id=entry_id: self._delete_timestamp(entry_id),
+            hover_foreground=Theme.ON_ACCENT,
         ).grid(row=0, column=next_action_column + 1)
 
         # Whole-row click target: forward clicks on passive children too.
         row_click = lambda _event=None, eid=entry_id: self._click_timestamp(eid)
-        for widget in (row_frame, dot, main_label, meta_frame):
+        for widget in (row_frame, leading_strip, dot, main_label, meta_frame):
             widget.bind("<Button-1>", row_click)
             widget.configure(cursor="hand2")
 
-        return {
+        widgets = {
             "frame": row_frame,
+            "leading_strip": leading_strip,
             "dot": dot,
             "label": main_label,
             "meta_frame": meta_frame,
+            "actions": actions,
             "meta_signature": None,
             "signature": None,
+            "full_label": "",
             "grid_row": None,
             "shot_button": shot_button,
             "take_button": take_button,
             "footage_button": footage_button,
             "footage_state": None,
         }
+        row_frame._row_widgets = widgets
+        row_frame.bind("<Configure>", self._on_row_frame_configure, add="+")
+        return widgets
 
     def _create_header_widgets(self, recording: RecordingInfo | None) -> dict:
         """Build the widget tree for one section header (once per segment).
@@ -2743,7 +2835,7 @@ class TimestampApp:
             open_button = self._flat_icon_button(
                 frame,
                 "📼",
-                Theme.GREEN_HOVER,
+                Theme.BTN_SURFACE_HOVER,
                 lambda number=recording.number: self._open_recording_video(number),
                 state="normal" if recording.path else "disabled",
             )
@@ -2804,9 +2896,10 @@ class TimestampApp:
 
         dot_color, text_color = self._entry_state_colors(entry, is_playing)
         widgets["dot"].configure(fg=dot_color)
-        widgets["label"].configure(
-            text=self._entry_label(entry, is_playing), fg=text_color
-        )
+        full_label = self._entry_label(entry, is_playing)
+        widgets["full_label"] = full_label
+        widgets["base_label"] = self._entry_label_base(entry)
+        widgets["label"].configure(text=full_label, fg=text_color)
         shot_button = widgets["shot_button"]
         if shot_button is not None:
             # Greyed until the async capture attaches the JPEG; also covers
@@ -2833,15 +2926,19 @@ class TimestampApp:
                 take_button.configure(
                     text="■ Stop",
                     bg=Theme.RED,
+                    fg=Theme.ON_ACCENT,
                     activebackground=Theme.RED_HOVER,
+                    activeforeground=Theme.ON_ACCENT,
                     state="normal",
                 )
             elif entry.status == "completed":
                 take_button.grid()
                 take_button.configure(
                     text="🎙",
-                    bg=Theme.BTN_SURFACE,
+                    bg=Theme.BG_PANEL_RAISED,
+                    fg=Theme.TEXT_BRIGHT,
                     activebackground=Theme.BTN_SURFACE_HOVER,
+                    activeforeground=Theme.TEXT_BRIGHT,
                     state="normal",
                 )
             else:
@@ -2851,71 +2948,109 @@ class TimestampApp:
         if widgets["meta_signature"] != meta_signature:
             self._rebuild_meta_chips(widgets["meta_frame"], entry)
             widgets["meta_signature"] = meta_signature
+        self._fit_row_main_label(widgets)
 
     def _rebuild_meta_chips(self, meta_frame: tk.Frame, entry: TimestampEntry) -> None:
         """Recreate the inline label/tag chips inside an existing frame.
 
         Shows up to ``ROW_TAG_CHIPS`` tag chips plus a "+N” overflow chip so
         a heavily tagged entry can never push the action icons off-row.
-        Chips forward clicks to the row's record/stop/play handler. Plain
-        tk.Label chips: tag-colored backgrounds keep the accent, minus the
-        rounded corners (accepted trade-off of the flat-row diet).
+        Chips forward clicks to the row's record/stop/play handler. Plain-tk
+        chips stay neutral: user tag colours appear only as a 3 px leading
+        marker, never as a text background.
         """
         for child in meta_frame.winfo_children():
             child.destroy()
         row_click = lambda _event=None, eid=entry.id: self._click_timestamp(eid)
 
-        def add_chip(widget: tk.Label) -> None:
-            widget.bind("<Button-1>", row_click)
-            widget.configure(cursor="hand2")
+        def add_chip(*widgets) -> None:
+            for widget in widgets:
+                widget.bind("<Button-1>", row_click)
+                widget.configure(cursor="hand2")
 
         next_column = 0
+        label_chip = None
         if entry.label:
-            chip = tk.Label(
+            label_chip = tk.Label(
                 meta_frame,
                 text=elide_middle(f'“{entry.label}”', ROW_LABEL_MAX_CHARS),
-                font=Theme.FONT_SMALL,
+                font=Theme.FONT_BODY,
                 fg=Theme.TEXT_BRIGHT,
-                bg=Theme.BG_ENTRY,
+                bg=Theme.BG_PANEL_RAISED,
                 anchor="w",
+                padx=4,
+                pady=0,
                 takefocus=0,
             )
-            chip.grid(row=0, column=next_column, padx=(0, 6), sticky="w")
-            add_chip(chip)
+            label_chip.grid(
+                row=0, column=next_column, padx=(0, 6), sticky="w"
+            )
+            add_chip(label_chip)
             next_column += 1
         visible_tags = entry.tags[:ROW_TAG_CHIPS]
         for tag_index, tag_name in enumerate(visible_tags):
-            chip = tk.Label(
+            tag_chip = tk.Frame(
                 meta_frame,
-                text=f" {tag_name} ",
-                font=Theme.FONT_SMALL,
-                bg=self._tag_color(tag_name),
-                fg=Theme.TEXT_BRIGHT,
+                bg=Theme.BG_PANEL_RAISED,
+                bd=0,
+                highlightthickness=1,
+                highlightbackground=Theme.DIVIDER,
+                highlightcolor=Theme.DIVIDER,
                 takefocus=0,
             )
-            chip.grid(row=0, column=next_column + tag_index, padx=(0, 4), sticky="w")
-            add_chip(chip)
+            marker = tk.Frame(
+                tag_chip,
+                bg=self._tag_color(tag_name),
+                width=3,
+                bd=0,
+                highlightthickness=0,
+                takefocus=0,
+            )
+            marker.pack(side="left", fill="y")
+            tag_label = tk.Label(
+                tag_chip,
+                text=tag_name,
+                font=Theme.FONT_BODY,
+                bg=Theme.BG_PANEL_RAISED,
+                fg=Theme.TEXT_BRIGHT,
+                padx=4,
+                pady=0,
+                takefocus=0,
+            )
+            tag_label.pack(side="left")
+            tag_chip.grid(
+                row=0,
+                column=next_column + tag_index,
+                padx=(0, 4),
+                sticky="w",
+            )
+            add_chip(tag_chip, marker, tag_label)
         hidden_tags = len(entry.tags) - len(visible_tags)
         if hidden_tags > 0:
             chip = tk.Label(
                 meta_frame,
                 text=f"+{hidden_tags}",
-                font=Theme.FONT_SMALL,
+                font=Theme.FONT_BUTTON_SMALL,
                 fg=Theme.TEXT_DIM,
-                bg=Theme.BG_ENTRY,
+                bg=Theme.BG_PANEL_RAISED,
+                padx=4,
                 takefocus=0,
             )
             chip.grid(
-                row=0, column=next_column + len(visible_tags), padx=(0, 4), sticky="w"
+                row=0,
+                column=next_column + len(visible_tags),
+                padx=(0, 4),
+                sticky="w",
             )
             add_chip(chip)
         if len(entry.takes) > 1:
             chip = tk.Label(
                 meta_frame,
                 text=f"🎙 {len(entry.takes)} takes",
-                font=Theme.FONT_SMALL,
+                font=Theme.FONT_BUTTON_SMALL,
                 fg=Theme.TEXT_DIM,
-                bg=Theme.BG_ENTRY,
+                bg=Theme.BG_PANEL_RAISED,
+                padx=4,
                 takefocus=0,
             )
             chip.grid(
@@ -2926,16 +3061,327 @@ class TimestampApp:
             )
             add_chip(chip)
 
+        meta_frame._label_chip = label_chip
+        meta_frame._label_source = f'“{entry.label}”' if entry.label else ""
+        meta_frame._meta_fit_width = None
+        if not getattr(meta_frame, "_meta_fit_bound", False):
+            meta_frame._meta_fit_bound = True
+            meta_frame.bind("<Configure>", self._on_meta_frame_configure, add="+")
+        self._fit_meta_label(meta_frame)
+
+    def _on_meta_frame_configure(self, event) -> None:
+        widget = event.widget
+        if widget is not None:
+            self._fit_meta_label(widget)
+
+    def _on_row_frame_configure(self, event) -> None:
+        widgets = getattr(event.widget, "_row_widgets", None)
+        if widgets is not None:
+            self._fit_row_main_label(widgets)
+
     @staticmethod
-    def _entry_label(entry: TimestampEntry, is_playing: bool) -> str:
+    def _label_chrome_width(label) -> int:
+        """Horizontal pixels a plain tk.Label adds around its text."""
+        total = 0
+        for option in ("padx", "borderwidth", "highlightthickness"):
+            try:
+                total += int(label.cget(option)) * 2
+            except (tk.TclError, ValueError):
+                continue
+        return total
+
+    def _measure_font(self, font_tuple):
+        cache = getattr(self, "_font_measure_cache", None)
+        if cache is None:
+            cache = {}
+            self._font_measure_cache = cache
+        measured = cache.get(font_tuple)
+        if measured is None:
+            measured = tkfont.Font(root=self.root, font=font_tuple)
+            cache[font_tuple] = measured
+        return measured
+
+    @staticmethod
+    def _grid_padx_total(info) -> int:
+        padx = info.get("padx", 0) if info else 0
+        if isinstance(padx, (tuple, list)):
+            return sum(int(value) for value in padx)
+        return int(padx) * 2
+
+    def _fit_meta_label(self, meta_frame: tk.Frame) -> None:
+        """Shorten the inline label chip when the row has no room for it.
+
+        Keeps the rest of the chip set (tags, overflow, takes) intact and
+        preserves the maximum-length ellipsis rule. When fewer than
+        ``ROW_LABEL_MIN_CHARS`` fit, the chip is hidden (and restored on a
+        later wider layout) rather than leaving a clipped quote dangling. Runs
+        after layout and on width changes; no-op for rows without a label chip.
+        """
+        try:
+            budget = int(meta_frame.winfo_width())
+        except (tk.TclError, ValueError):
+            return
+        if budget <= 1:
+            return
+        if getattr(meta_frame, "_meta_fit_width", None) == budget:
+            return
+        meta_frame._meta_fit_width = budget
+        label_chip = getattr(meta_frame, "_label_chip", None)
+        source = getattr(meta_frame, "_label_source", "")
+        if label_chip is None or not source:
+            return
+        try:
+            if not label_chip.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        fixed = 0
+        for child in meta_frame.winfo_children():
+            if child is label_chip:
+                continue
+            try:
+                fixed += int(child.winfo_reqwidth())
+                fixed += self._grid_padx_total(child.grid_info())
+            except tk.TclError:
+                continue
+        try:
+            label_chrome = self._label_chrome_width(label_chip)
+            label_grid_pad = self._grid_padx_total(label_chip.grid_info())
+        except (tk.TclError, ValueError):
+            label_chrome = 0
+            label_grid_pad = 0
+        available_text = budget - fixed - label_chrome - label_grid_pad
+        measured = self._measure_font(Theme.FONT_BODY)
+        minimum_text = elide_middle(source, ROW_LABEL_MIN_CHARS)
+        if available_text <= 0 or measured.measure(minimum_text) > available_text:
+            # Too narrow to keep even the minimum honest label fragment:
+            # hide the chip rather than leaving a clipped quote dangling.
+            try:
+                if label_chip.winfo_manager():
+                    label_chip.grid_remove()
+            except tk.TclError:
+                pass
+            return
+        try:
+            if label_chip.winfo_manager() != "grid":
+                label_chip.grid()
+        except tk.TclError:
+            pass
+        candidate = elide_middle(source, ROW_LABEL_MAX_CHARS)
+        if measured.measure(candidate) > available_text:
+            candidate = minimum_text
+            for limit in range(ROW_LABEL_MAX_CHARS - 1, ROW_LABEL_MIN_CHARS - 1, -1):
+                attempt = elide_middle(source, limit)
+                if measured.measure(attempt) <= available_text:
+                    candidate = attempt
+                    break
+        try:
+            if label_chip.cget("text") != candidate:
+                label_chip.configure(text=candidate)
+        except tk.TclError:
+            pass
+
+    def _fit_row_main_label(self, widgets: dict) -> None:
+        """Fit the row's main line so action icons stay on-canvas.
+
+        The grid already lets the meta column shrink (weight 1), but a long
+        DM Mono state/error/replay line can still request more width than the
+        viewport, pushing the fixed action column off-screen. Reserve the
+        fixed meta chips and actions, then fit the main line into the
+        remainder. The ref + time prefix is kept intact when possible; state
+        hints are preserved before replay identity, and long state hints are
+        middle-elided only when even they do not fit. Reserve a minimal label
+        chip slot only when that leaves the prefix visible too. No-op while the
+        row is unlaid-out.
+        """
+        row_frame = widgets.get("frame")
+        main_label = widgets.get("label")
+        meta_frame = widgets.get("meta_frame")
+        if row_frame is None or main_label is None or meta_frame is None:
+            return
+        try:
+            if not row_frame.winfo_exists() or not main_label.winfo_exists():
+                return
+            row_width = int(row_frame.winfo_width())
+        except (tk.TclError, ValueError):
+            return
+        if row_width <= 1:
+            return
+        full_text = widgets.get("full_label") or main_label.cget("text")
+        if not full_text:
+            return
+
+        fixed = 0
+        for fixed_widget in (
+            widgets.get("leading_strip"),
+            widgets.get("dot"),
+            widgets.get("actions"),
+        ):
+            if fixed_widget is None:
+                continue
+            try:
+                fixed += int(fixed_widget.winfo_reqwidth())
+                fixed += self._grid_padx_total(fixed_widget.grid_info())
+            except tk.TclError:
+                continue
+
+        # Reserve the fixed meta chips (tags, overflow, takes). The label chip
+        # is elastic: if the row can also keep the full ref/time prefix plus a
+        # minimal label chip, reserve a slot for it; otherwise keep the main
+        # line fuller and let _fit_meta_label hide the chip.
+        label_chip = getattr(meta_frame, "_label_chip", None)
+        label_source = getattr(meta_frame, "_label_source", "")
+        meta_min = 0
+        for child in meta_frame.winfo_children():
+            if child is label_chip:
+                continue
+            try:
+                meta_min += int(child.winfo_reqwidth())
+                meta_min += self._grid_padx_total(child.grid_info())
+            except tk.TclError:
+                continue
+
+        try:
+            main_grid_pad = self._grid_padx_total(main_label.grid_info())
+            meta_grid_pad = self._grid_padx_total(meta_frame.grid_info())
+        except (tk.TclError, ValueError):
+            return
+        main_chrome = self._label_chrome_width(main_label)
+        main_budget = (
+            row_width
+            - fixed
+            - meta_grid_pad
+            - meta_min
+            - main_grid_pad
+            - 2  # rounding/measurement safety margin
+        )
+        available_text = max(0, main_budget - main_chrome)
+        measured_main = self._measure_font(Theme.FONT_ROW)
+        base_text = widgets.get("base_label") or ""
+        base_width = (
+            measured_main.measure(base_text)
+            if base_text and full_text.startswith(base_text)
+            else 0
+        )
+        label_min_width = 0
+        if label_chip is not None and label_source:
+            try:
+                measured_body = self._measure_font(Theme.FONT_BODY)
+                minimum_label = elide_middle(label_source, ROW_LABEL_MIN_CHARS)
+                label_min_width = (
+                    measured_body.measure(minimum_label)
+                    + self._label_chrome_width(label_chip)
+                    + self._grid_padx_total(label_chip.grid_info())
+                )
+            except (tk.TclError, ValueError):
+                label_min_width = 0
+        base_fits = bool(base_text) and base_width > 0 and base_width <= available_text
+        if (
+            label_min_width > 0
+            and base_fits
+            and available_text - base_width >= label_min_width + 2
+        ):
+            available_text -= label_min_width + 2
+
+        if measured_main.measure(full_text) <= available_text:
+            candidate = full_text
+        elif base_fits:
+            # Keep ref + time intact. State hints (pending/recording/error/
+            # completed) keep priority over replay identity: fit the hint
+            # whole, then squeeze the REPLAY filename into whatever remains;
+            # only if even the hint is too wide middle-elide the hint.
+            remaining = available_text - base_width
+            suffix = full_text[len(base_text):]
+            replay_prefix = ""
+            hint = suffix
+            if suffix.startswith("   REPLAY "):
+                cut_positions = [
+                    pos
+                    for sep in ("   · ", "   ■ ")
+                    if (pos := suffix.find(sep, len("   REPLAY "))) != -1
+                ]
+                if cut_positions:
+                    cut = min(cut_positions)
+                    replay_prefix = suffix[:cut]
+                    hint = suffix[cut:]
+                else:
+                    replay_prefix = suffix
+                    hint = ""
+
+            def fit_hint(text: str, width: int) -> str:
+                if measured_main.measure(text) <= width:
+                    return text
+                if len(text) <= 12:
+                    marker = " …"
+                    return marker if measured_main.measure(marker) <= width else ""
+                for limit in range(len(text) - 1, 4, -1):
+                    attempt = elide_middle(text, limit)
+                    if measured_main.measure(attempt) <= width:
+                        return attempt
+                marker = " …"
+                return marker if measured_main.measure(marker) <= width else ""
+
+            def fit_replay_prefix(prefix: str, width: int) -> str:
+                marker = "   REPLAY "
+                if measured_main.measure(prefix) <= width:
+                    return prefix
+                if prefix.startswith(marker):
+                    name = prefix[len(marker):]
+                    for limit in range(len(name) - 1, 4, -1):
+                        attempt = marker + elide_middle(name, limit)
+                        if measured_main.measure(attempt) <= width:
+                            return attempt
+                for fallback in ("   REPLAY…", "   REPLAY"):
+                    if measured_main.measure(fallback) <= width:
+                        return fallback
+                return ""
+
+            if hint and measured_main.measure(hint) <= remaining:
+                prefix_budget = max(0, remaining - measured_main.measure(hint))
+                fitted_prefix = (
+                    fit_replay_prefix(replay_prefix, prefix_budget)
+                    if replay_prefix
+                    else ""
+                )
+                candidate = base_text + fitted_prefix + hint
+            elif hint:
+                candidate = base_text + fit_hint(hint, remaining)
+            elif replay_prefix:
+                candidate = base_text + fit_replay_prefix(replay_prefix, remaining)
+            else:
+                candidate = base_text
+            if not candidate:
+                candidate = base_text
+        else:
+            candidate = elide_middle(full_text, ROW_MAIN_MIN_CHARS)
+            if measured_main.measure(candidate) <= available_text:
+                for limit in range(len(full_text) - 1, ROW_MAIN_MIN_CHARS - 1, -1):
+                    attempt = elide_middle(full_text, limit)
+                    if measured_main.measure(attempt) <= available_text:
+                        candidate = attempt
+                        break
+        try:
+            if main_label.cget("text") != candidate:
+                main_label.configure(text=candidate)
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _entry_label_base(entry: TimestampEntry) -> str:
+        """Stable ref + time prefix; fitting never drops these on roomy rows."""
+        return f"{format_entry_ref(entry)}   {format_elapsed_display(entry.elapsed_seconds)}"
+
+    @classmethod
+    def _entry_label(cls, entry: TimestampEntry, is_playing: bool) -> str:
         """Compact single-line text: ref · time · short state hint."""
-        base = f"{format_entry_ref(entry)}   {format_elapsed_display(entry.elapsed_seconds)}"
+        base = cls._entry_label_base(entry)
         if entry.kind == "replay":
             base = f"{base}   REPLAY {elide_middle(replay_display_name(entry.replay_file) or '', 32)}"
             if entry.status == "pending":
                 return f"{base}   · no audio — click to record"
             if entry.status == "recording":
-                return f"{base}   ● recording — click to stop"
+                return f"{base}   ■ recording — click to stop"
             if entry.status == "error":
                 reason = elide_middle(str(entry.error or "unknown error"), 40)
                 return f"{base}   · error, click to retry: {reason}"
@@ -2945,7 +3391,7 @@ class TimestampApp:
         if entry.status == "pending":
             return f"{base}   · click to record"
         if entry.status == "recording":
-            return f"{base}   ● recording — click to stop"
+            return f"{base}   ■ recording — click to stop"
         if entry.status == "error":
             reason = elide_middle(str(entry.error or "unknown error"), 40)
             return f"{base}   · error, click to retry: {reason}"
@@ -2972,7 +3418,7 @@ class TimestampApp:
                 return Theme.RED, Theme.RED
             if entry.status == "completed":
                 if is_playing:
-                    return Theme.BLUE, Theme.BLUE
+                    return Theme.ACCENT, Theme.TEXT_BRIGHT
                 return Theme.GREEN, Theme.TEXT_BRIGHT
         if entry.status == "recording":
             return Theme.RED, Theme.RED
@@ -2980,7 +3426,7 @@ class TimestampApp:
             return Theme.RED, Theme.RED
         if entry.status == "completed":
             if is_playing:
-                return Theme.BLUE, Theme.BLUE
+                return Theme.ACCENT, Theme.TEXT_BRIGHT
             return Theme.GREEN, Theme.TEXT_BRIGHT
         return Theme.GREY, Theme.TEXT_DIM  # pending
 
@@ -3011,19 +3457,24 @@ class TimestampApp:
         )
         self._on_obs_status_change("connecting")
 
-    def _open_obs_settings(self) -> None:
-        if self._obs_settings_dialog is not None and self._obs_settings_dialog.winfo_exists():
-            try:
-                self._obs_settings_dialog._focus()
-            except tk.TclError:
-                pass
+    def _open_settings(self) -> None:
+        if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
+            self._settings_dialog._focus()
             return
-        self._obs_settings_dialog = ObsSettingsDialog(self, dict(self.obs_settings), self._apply_obs_settings)
+        self._close_recent_popup()
+        self._settings_dialog = SettingsDialog(self)
+
+    def _set_obs_display(self, text: str, color: str, button: str) -> None:
+        self._obs_display = (text, color, button)
+        self.obs_status_label.configure(text=text, text_color=color)
+        dialog = self._settings_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.refresh_obs_status()
 
     def _apply_obs_settings(self, new_settings: dict) -> None:
         self.obs_settings = dict(new_settings)
         self._save_config()
-        self._set_status(f"OBS settings saved ({self.obs_settings['host']}:{self.obs_settings['port']}).", Theme.BLUE)
+        self._set_status(f"OBS settings saved ({self.obs_settings['host']}:{self.obs_settings['port']}).", Theme.TEXT_SECONDARY)
         was_connected = self.obs_manager.is_connected
         auto = bool(self.obs_settings.get("auto_connect", True))
         # Tear down with new params, then reconnect per new auto flag.
@@ -3138,31 +3589,37 @@ class TimestampApp:
             self.session.stop_timer()
         self._update_action_state()
         self._schedule_list_refresh()
-        self._set_status("OBS recording stopped. Project session locked.", Theme.BLUE)
+        self._set_status("OBS recording stopped. Project session locked.", Theme.TEXT_SECONDARY)
 
     def _update_action_state(self) -> None:
         has_session = bool(self.session)
         timer_running = bool(self.session and self.session.timer_running)
         is_paused = bool(self.session and getattr(self.session, "timer_paused", False))
-        self.new_timestamp_button.configure(
-            state="normal" if timer_running and not is_paused else "disabled"
+        apply_button_style(
+            self.new_timestamp_button,
+            "primary",
+            enabled=timer_running and not is_paused,
         )
-        self.manual_timestamp_button.configure(
-            state="normal" if has_session else "disabled"
+        apply_button_style(self.manual_timestamp_button, "secondary", enabled=has_session)
+        apply_button_style(
+            self.timer_toggle_button,
+            "destructive" if timer_running else "secondary",
+            enabled=has_session,
         )
         self.timer_toggle_button.configure(
-            state="normal" if has_session else "disabled",
-            text=("■ Stop timer" if timer_running else "▶ Start timer"),
-            fg_color=(Theme.RED if timer_running else Theme.GREEN),
-            hover_color=(Theme.RED_HOVER if timer_running else Theme.GREEN_HOVER),
+            text=("■ Stop timer" if timer_running else "▶ Start timer")
         )
         if timer_running:
             self.pause_button.grid()
             obs_drives = bool(self.obs_manager.is_connected and self.obs_manager.is_recording)
             if is_paused:
-                self.pause_button.configure(text="▶ Resume", fg_color=Theme.GREEN, hover_color=Theme.GREEN_HOVER, state="normal")
+                apply_button_style(self.pause_button, "primary", enabled=True)
+                self.pause_button.configure(text="▶ Resume")
             else:
-                self.pause_button.configure(text="⏸ Pause", fg_color=Theme.GREY if obs_drives else Theme.BTN_SURFACE, hover_color=Theme.GREY_HOVER if obs_drives else Theme.BTN_SURFACE_HOVER, state="disabled" if obs_drives else "normal")
+                apply_button_style(
+                    self.pause_button, "secondary", enabled=not obs_drives
+                )
+                self.pause_button.configure(text="⏸ Pause")
         else:
             try:
                 self.pause_button.grid_remove()
@@ -3221,8 +3678,7 @@ class TimestampApp:
             if status == "connected":
                 self._obs_last_failure_reason = None
                 self._obs_was_up = True
-                self.obs_status_label.configure(text="● OBS connected", text_color=Theme.GREEN)
-                self.obs_connect_button.configure(text="Disconnect")
+                self._set_obs_display("■ OBS connected", Theme.GREEN, "Disconnect")
                 # Surface the replay-buffer state immediately so silent
                 # no-logging has an visible explanation from the start.
                 replay_state = self.obs_manager.replay_buffer_active
@@ -3238,8 +3694,7 @@ class TimestampApp:
                         Theme.AMBER,
                     )
             elif status == "connecting":
-                self.obs_status_label.configure(text="● OBS connecting", text_color=Theme.AMBER)
-                self.obs_connect_button.configure(text="Connecting...")
+                self._set_obs_display("■ OBS connecting", Theme.AMBER, "Connecting...")
             elif status == "waiting":
                 # The auto-reconnect watchdog is hunting for OBS. If the
                 # connection died mid-use, finalize any stale recording
@@ -3251,8 +3706,7 @@ class TimestampApp:
                     self._obs_was_up = False
                     if (self.session and self.session.timer_running) or self.recorder.active:
                         self._stop_obs_timer()
-                self.obs_status_label.configure(text="● Waiting for OBS…", text_color=Theme.AMBER)
-                self.obs_connect_button.configure(text="Connect OBS")
+                self._set_obs_display("■ Waiting for OBS…", Theme.AMBER, "Connect OBS")
                 # Surface the waiting reason once per distinct failure so
                 # "Wrong password" does not hide behind a silent amber dot.
                 # Duplicate "waiting" pulses every ~5 s are otherwise quiet.
@@ -3261,30 +3715,25 @@ class TimestampApp:
                 self._obs_was_up = False
                 if was_up:
                     self._stop_obs_timer()
-                self.obs_status_label.configure(text="● OBS disconnected", text_color=Theme.RED)
-                self.obs_connect_button.configure(text="Connect OBS")
+                self._set_obs_display("■ OBS disconnected", Theme.RED, "Connect OBS")
             elif status.startswith("auth_error:"):
                 self._obs_was_up = False
                 reason = status[11:].strip()
                 if reason != self._obs_last_failure_reason:
                     self._obs_last_failure_reason = reason
-                    self.obs_status_label.configure(text="● OBS auth failed", text_color=Theme.RED)
-                    self.obs_connect_button.configure(text="Connect OBS")
+                    self._set_obs_display("■ OBS auth failed", Theme.RED, "Connect OBS")
                     self._set_status(f"OBS refused the password — click ⚙ to edit connection settings. ({reason})", Theme.RED)
                 else:
-                    self.obs_status_label.configure(text="● OBS auth failed", text_color=Theme.RED)
-                    self.obs_connect_button.configure(text="Connect OBS")
+                    self._set_obs_display("■ OBS auth failed", Theme.RED, "Connect OBS")
             elif status.startswith("error:"):
                 self._obs_was_up = False
                 reason = status[6:].strip()
                 if reason != self._obs_last_failure_reason:
                     self._obs_last_failure_reason = reason
-                    self.obs_status_label.configure(text="● OBS error", text_color=Theme.RED)
-                    self.obs_connect_button.configure(text="Connect OBS")
+                    self._set_obs_display("■ OBS error", Theme.RED, "Connect OBS")
                     self._set_status(reason, Theme.RED)
                 else:
-                    self.obs_status_label.configure(text="● OBS error", text_color=Theme.RED)
-                    self.obs_connect_button.configure(text="Connect OBS")
+                    self._set_obs_display("■ OBS error", Theme.RED, "Connect OBS")
 
         try:
             self.root.after(0, update)
@@ -3410,9 +3859,9 @@ class TimestampApp:
         is_paused = bool(self.session and getattr(self.session, "timer_paused", False))
         if self.session and self.session.timer_running and current is not None:
             if is_paused:
-                self.rec_indicator_label.configure(text=f"● PAUSED {current.number}", text_color=Theme.AMBER)
+                self.rec_indicator_label.configure(text=f"■ PAUSED {current.number}", text_color=Theme.AMBER)
             else:
-                self.rec_indicator_label.configure(text=f"● REC {current.number}", text_color=Theme.GREEN)
+                self.rec_indicator_label.configure(text=f"■ REC {current.number}", text_color=Theme.GREEN)
         else:
             self.rec_indicator_label.configure(text="")
         self.root.after(500, self._update_clock)
@@ -3457,7 +3906,7 @@ class OverlayDialog(ctk.CTkFrame):
     """
 
     def __init__(self, app, width: int, height: int) -> None:
-        super().__init__(app.root, fg_color=Theme.BG_DARKEST)
+        super().__init__(app.root, fg_color=Theme.BG_WINDOW)
         self.app = app
         self._desired_width = width
         self._desired_height = height
@@ -3470,9 +3919,9 @@ class OverlayDialog(ctk.CTkFrame):
         self.card = ctk.CTkFrame(
             self,
             fg_color=Theme.BG_SURFACE,
-            corner_radius=12,
-            border_width=1,
-            border_color=Theme.DIVIDER,
+            corner_radius=Theme.RADIUS_PANEL,
+            border_width=2,
+            border_color=Theme.TEXT_BRIGHT,
         )
         try:
             self.card.pack_propagate(False)
@@ -3628,23 +4077,29 @@ class TagManagerDialog(OverlayDialog):
         ).pack(fill="x", padx=18, pady=(0, 8))
 
         self._list_frame = ctk.CTkScrollableFrame(
-            self.card, fg_color=Theme.BG_ENTRY, height=170
+            self.card,
+            height=170,
+            border_width=1,
+            border_color=Theme.DIVIDER,
+            **scrollable_kwargs(fg_color=Theme.BG_WINDOW),
         )
         self._list_frame.pack(fill="both", expand=True, padx=14, pady=(0, 10))
         self._rebuild_list()
 
-        form = ctk.CTkFrame(self.card, fg_color="transparent")
+        form = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         form.pack(fill="x", padx=18)
         ctk.CTkLabel(
             form, text="Name", font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM
         ).pack(anchor="w")
-        name_row = ctk.CTkFrame(form, fg_color="transparent")
+        name_row = ctk.CTkFrame(form, fg_color="transparent", corner_radius=0)
         name_row.pack(fill="x")
         self.name_entry = ctk.CTkEntry(
             name_row,
             placeholder_text=f"e.g. boss (max {TAG_NAME_MAX_LENGTH} characters)",
             font=Theme.FONT_BODY,
+            **input_kwargs(),
         )
+        apply_input_style(self.name_entry)
         self.name_entry.pack(side="left", fill="x", expand=True)
         self.name_entry.bind("<Return>", lambda _event: self._submit())
         self.primary_button = ctk.CTkButton(
@@ -3652,17 +4107,15 @@ class TagManagerDialog(OverlayDialog):
             text="Add tag",
             width=96,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREEN,
-            hover_color=Theme.GREEN_HOVER,
-            text_color="#000000",
             command=self._submit,
+            **button_kwargs("primary"),
         )
         self.primary_button.pack(side="left", padx=(8, 0))
 
         ctk.CTkLabel(
             form, text="Color", font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM
         ).pack(anchor="w", pady=(8, 0))
-        palette = ctk.CTkFrame(form, fg_color="transparent")
+        palette = ctk.CTkFrame(form, fg_color="transparent", corner_radius=0)
         palette.pack(fill="x")
         for index, hex_color in enumerate(self.PALETTE):
             swatch = ctk.CTkButton(
@@ -3670,11 +4123,12 @@ class TagManagerDialog(OverlayDialog):
                 text="",
                 width=26,
                 height=26,
-                corner_radius=6,
-                border_width=2,
-                border_color="#000000",
+                corner_radius=Theme.RADIUS_CONTROL,
+                border_width=1,
+                border_color=Theme.DIVIDER,
                 fg_color=hex_color,
                 hover_color=hex_color,
+                text_color=Theme.TEXT_BRIGHT,
                 command=lambda c=hex_color: self._select_color(c),
             )
             swatch.grid(row=index // 6, column=index % 6, padx=3, pady=3)
@@ -3685,9 +4139,8 @@ class TagManagerDialog(OverlayDialog):
             width=70,
             height=26,
             font=Theme.FONT_SMALL,
-            fg_color=Theme.BTN_SURFACE,
-            hover_color=Theme.BTN_SURFACE_HOVER,
             command=self._pick_custom_color,
+            **button_kwargs("secondary"),
         ).grid(row=1, column=6, padx=(10, 0), pady=3, sticky="w")
         self._update_swatch_states()
 
@@ -3702,7 +4155,7 @@ class TagManagerDialog(OverlayDialog):
         )
         self.feedback_label.pack(fill="x", padx=18, pady=(6, 0))
 
-        footer = ctk.CTkFrame(self.card, fg_color="transparent")
+        footer = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         footer.pack(fill="x", padx=18, pady=(8, 16))
         footer.grid_columnconfigure(1, weight=1)
         self.cancel_edit_button = ctk.CTkButton(
@@ -3710,9 +4163,8 @@ class TagManagerDialog(OverlayDialog):
             text="Cancel edit",
             width=96,
             font=Theme.FONT_SMALL,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
             command=self._exit_edit_mode,
+            **button_kwargs("secondary"),
         )
         self.cancel_edit_button.grid(row=0, column=0, sticky="w")
         self.cancel_edit_button.grid_remove()
@@ -3721,9 +4173,8 @@ class TagManagerDialog(OverlayDialog):
             text="Close",
             width=100,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
             command=self._close,
+            **button_kwargs("secondary"),
         ).grid(row=0, column=2, sticky="e")
 
         self._focus_name_requested = focus_name
@@ -3745,40 +4196,47 @@ class TagManagerDialog(OverlayDialog):
         for definition in self._definitions:
             name = str(definition.get("name", ""))
             color = str(definition.get("color", Theme.GREY))
-            row = ctk.CTkFrame(self._list_frame, fg_color="transparent")
+            row = ctk.CTkFrame(
+                self._list_frame,
+                fg_color=Theme.BG_PANEL_RAISED,
+                corner_radius=Theme.RADIUS_PANEL,
+                border_width=1,
+                border_color=Theme.DIVIDER,
+            )
             row.pack(fill="x", padx=4, pady=2)
-            ctk.CTkButton(
+            delete_button = ctk.CTkButton(
                 row,
                 text="Delete",
                 width=64,
                 height=24,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BTN_SURFACE,
-                hover_color=Theme.RED_HOVER,
                 command=lambda n=name: self._delete(n),
-            ).pack(side="right", padx=(6, 2))
+                **button_kwargs("destructive"),
+            )
+            attach_hover_text_color(delete_button, Theme.RED, Theme.ON_ACCENT)
+            delete_button.pack(side="right", padx=(6, 2))
             ctk.CTkButton(
                 row,
                 text="Edit",
                 width=56,
                 height=24,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BTN_SURFACE,
-                hover_color=Theme.BTN_SURFACE_HOVER,
                 command=lambda n=name: self._edit(n),
+                **button_kwargs("secondary"),
             ).pack(side="right", padx=2)
             ctk.CTkLabel(
                 row,
                 text=f"#{name}",
                 font=Theme.FONT_BODY,
+                text_color=Theme.TEXT_BRIGHT,
                 anchor="w",
             ).pack(side="left", padx=(2, 8))
             ctk.CTkLabel(
                 row,
                 text="",
-                width=22,
-                height=22,
-                corner_radius=5,
+                width=16,
+                height=16,
+                corner_radius=Theme.RADIUS_CONTROL,
                 fg_color=color,
             ).pack(side="right", padx=2)
 
@@ -3807,7 +4265,12 @@ class TagManagerDialog(OverlayDialog):
     def _update_swatch_states(self) -> None:
         for hex_color, swatch in self._swatches:
             selected = hex_color.lower() == self._selected_color.lower()
-            swatch.configure(border_color="#FFFFFF" if selected else "#000000")
+            swatch.configure(
+                border_width=2 if selected else 1,
+                border_color=Theme.TEXT_BRIGHT if selected else Theme.DIVIDER,
+                text="✓" if selected else "",
+                text_color=contrast_text_color(hex_color),
+            )
 
     def _pick_custom_color(self) -> None:
         result = colorchooser.askcolor(
@@ -3921,81 +4384,261 @@ class TagManagerDialog(OverlayDialog):
                 pass
 
 
-class ObsSettingsDialog(OverlayDialog):
-    """Modal dialog to edit OBS WebSocket connection settings."""
+class SettingsDialog(OverlayDialog):
+    """General settings apply immediately; OBS edits require an explicit save."""
 
-    def __init__(self, app, obs_settings: dict, on_save) -> None:
-        super().__init__(app, 380, 360)
-        self._on_save = on_save
-        header = ctk.CTkFrame(self.card, fg_color="transparent")
-        header.pack(fill="x", padx=18, pady=(14, 4))
+    def __init__(self, app) -> None:
+        super().__init__(app, 540, 450)
+        self._active_tab = "General"
+        header = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
+        header.pack(fill="x", padx=16, pady=(10, 4))
         ctk.CTkLabel(
-            header, text="OBS connection", font=Theme.FONT_SUBTITLE,
-            text_color=Theme.TEXT_BRIGHT, anchor="w",
-        ).pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(
-            header, text="✕", width=28, height=28, font=Theme.FONT_SMALL,
-            fg_color=Theme.BTN_SURFACE, hover_color=Theme.RED_HOVER, command=self.destroy
-        ).pack(side="right")
-        ctk.CTkLabel(
-            self.card,
-            text="Host, port, and password for OBS WebSocket (Tools → WebSocket Server Settings).",
-            font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM, anchor="w", wraplength=340, justify="left",
-        ).pack(fill="x", padx=18, pady=(0, 10))
-        # Host
-        ctk.CTkLabel(self.card, text="Host", font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM, anchor="w").pack(fill="x", padx=18)
-        self.host_entry = ctk.CTkEntry(self.card, font=Theme.FONT_BODY, placeholder_text="localhost")
-        self.host_entry.insert(0, str(obs_settings.get("host", "localhost")))
-        self.host_entry.pack(fill="x", padx=18, pady=(2, 8))
-        # Port
-        ctk.CTkLabel(self.card, text="Port", font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM, anchor="w").pack(fill="x", padx=18)
-        self.port_entry = ctk.CTkEntry(self.card, font=Theme.FONT_BODY, placeholder_text="4455")
-        self.port_entry.insert(0, str(obs_settings.get("port", 4455)))
-        self.port_entry.pack(fill="x", padx=18, pady=(2, 8))
-        # Password
-        ctk.CTkLabel(self.card, text="Password (leave empty if none)", font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM, anchor="w").pack(fill="x", padx=18)
-        pw_row = ctk.CTkFrame(self.card, fg_color="transparent")
-        pw_row.pack(fill="x", padx=18, pady=(2, 4))
-        self.password_entry = ctk.CTkEntry(pw_row, font=Theme.FONT_BODY, placeholder_text="Password", show="•")
-        self.password_entry.insert(0, str(obs_settings.get("password", "")))
-        self.password_entry.pack(side="left", fill="x", expand=True)
-        self._pw_visible = False
-        ctk.CTkButton(pw_row, text="Show", width=56, height=28, font=Theme.FONT_SMALL, fg_color=Theme.BTN_SURFACE, hover_color=Theme.BTN_SURFACE_HOVER, command=self._toggle_pw).pack(side="left", padx=(6, 0))
-        self._show_btn = pw_row.winfo_children()[-1]
-        # Auto-connect
-        self.auto_var = tk.BooleanVar(value=bool(obs_settings.get("auto_connect", True)))
-        self.auto_check = ctk.CTkCheckBox(self.card, text="Auto-connect & reconnect", variable=self.auto_var, font=Theme.FONT_SMALL, text_color=Theme.TEXT_BRIGHT)
-        self.auto_check.pack(anchor="w", padx=18, pady=(10, 4))
-        self.feedback_label = ctk.CTkLabel(self.card, text="", font=Theme.FONT_SMALL, text_color=Theme.RED, anchor="w", wraplength=340, justify="left")
-        self.feedback_label.pack(fill="x", padx=18, pady=(4, 0))
-        btns = ctk.CTkFrame(self.card, fg_color="transparent")
-        btns.pack(fill="x", padx=18, pady=(10, 16))
-        btns.grid_columnconfigure(0, weight=1)
-        ctk.CTkButton(btns, text="Save", width=100, font=Theme.FONT_BUTTON, fg_color=Theme.GREEN, hover_color=Theme.GREEN_HOVER, text_color="#000000", command=self._save).grid(row=0, column=1, padx=(8, 0))
-        ctk.CTkButton(btns, text="Cancel", width=100, font=Theme.FONT_BUTTON, fg_color=Theme.GREY, hover_color=Theme.GREY_HOVER, command=self._close).grid(row=0, column=0, sticky="e")
+            header,
+            text="Settings",
+            font=Theme.FONT_SUBTITLE,
+            text_color=Theme.TEXT_BRIGHT,
+        ).pack(side="left")
+        close_button = ctk.CTkButton(
+            header,
+            text="✕",
+            width=28,
+            height=28,
+            font=Theme.FONT_SMALL,
+            command=self.destroy,
+            **button_kwargs("secondary_danger_hover"),
+        )
+        attach_hover_text_color(close_button, Theme.TEXT_BRIGHT, Theme.ON_ACCENT)
+        close_button.pack(side="right")
+        tabs = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
+        tabs.pack(fill="x", padx=16)
+        self.tab_buttons = {}
+        for name in ("General", "OBS"):
+            button = ctk.CTkButton(
+                tabs,
+                text=name,
+                width=100,
+                height=26,
+                font=Theme.FONT_BUTTON_SMALL,
+                command=lambda n=name: self.show_tab(n),
+                **button_kwargs("secondary"),
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.tab_buttons[name] = button
+        sync_tab_buttons(self.tab_buttons, self._active_tab)
+        footer = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
+        footer.pack(side="bottom", fill="x", padx=16, pady=(4, 10))
+        self.feedback_label = ctk.CTkLabel(footer, text="", font=Theme.FONT_SMALL,
+                                           text_color=Theme.RED, anchor="w")
+        self.feedback_label.pack(side="left", fill="x", expand=True)
+        self.save_button = ctk.CTkButton(
+            footer,
+            text="Save OBS settings",
+            width=130,
+            font=Theme.FONT_BUTTON,
+            command=self._save_obs,
+            **button_kwargs("primary"),
+        )
+        self.save_button.pack(side="right")
+        body = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
+        body.pack(fill="both", expand=True, padx=12, pady=4)
+        self.general = ctk.CTkScrollableFrame(
+            body, **scrollable_kwargs(fg_color=Theme.BG_WINDOW)
+        )
+        self.obs = ctk.CTkScrollableFrame(
+            body, **scrollable_kwargs(fg_color=Theme.BG_WINDOW)
+        )
+        self._build_general()
+        self._build_obs()
+        self.show_tab("General")
         self.after(60, self._focus)
 
-    def _focus(self) -> None:
-        try:
-            self.lift(); self.card.lift(); self.grab_set(); self.host_entry.focus_set()
-        except tk.TclError:
-            pass
+    def _label(self, parent, text):
+        ctk.CTkLabel(parent, text=text, font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM,
+                     anchor="w").pack(fill="x", pady=(8, 2))
+
+    def _build_general(self) -> None:
+        self._label(self.general, "Microphone")
+        row = ctk.CTkFrame(self.general, fg_color="transparent", corner_radius=0)
+        row.pack(fill="x")
+        self.device_var = tk.StringVar(value="System default")
+        # CTkOptionMenu has no border option; wrap it in a square 1 px rule
+        # without changing the 28 px row height (menu 26 + 2 px ring).
+        menu_wrap = tk.Frame(
+            row,
+            bg=Theme.BG_ENTRY,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=Theme.DIVIDER,
+            highlightcolor=Theme.DIVIDER,
+            takefocus=0,
+        )
+        menu_wrap.pack(side="left", fill="x", expand=True)
+        self.device_menu = ctk.CTkOptionMenu(
+            menu_wrap,
+            variable=self.device_var,
+            values=["System default"],
+            command=self.app._select_device,
+            height=26,
+            font=Theme.FONT_BODY,
+            **option_menu_kwargs(),
+        )
+        self.device_menu.pack(fill="x", expand=True)
+        ctk.CTkButton(
+            row,
+            text="Refresh",
+            width=80,
+            font=Theme.FONT_BUTTON_SMALL,
+            command=self.app._refresh_devices,
+            **button_kwargs("secondary"),
+        ).pack(side="left", padx=(6, 0))
+        self._label(self.general, "Output folder")
+        self.folder_label = ctk.CTkLabel(
+            self.general,
+            text="",
+            anchor="w",
+            justify="left",
+            wraplength=430,
+            font=Theme.FONT_SMALL,
+            text_color=Theme.TEXT_SECONDARY,
+        )
+        self.folder_label.pack(fill="x")
+        ctk.CTkButton(
+            self.general,
+            text="Browse",
+            width=100,
+            font=Theme.FONT_BUTTON_SMALL,
+            command=self.app._choose_output_folder,
+            **button_kwargs("secondary"),
+        ).pack(anchor="w", pady=(4, 0))
+        self._label(self.general, "Timestamp hotkey")
+        self.hotkey_button = ctk.CTkButton(
+            self.general,
+            text="",
+            font=Theme.FONT_BUTTON_SMALL,
+            command=self.app._change_timestamp_key,
+            **button_kwargs("secondary"),
+        )
+        self.hotkey_button.pack(anchor="w")
+        self._label(self.general, "Press a key or supported mouse button; Esc cancels capture.")
+        self._label(self.general, "General changes save immediately. Microphone changes apply to the next take.")
+        self.refresh_general()
+
+    def _build_obs(self) -> None:
+        row = ctk.CTkFrame(self.obs, fg_color="transparent", corner_radius=0)
+        row.pack(fill="x", pady=(4, 2))
+        self.obs_status_label = ctk.CTkLabel(
+            row, text="", anchor="w", font=Theme.FONT_SMALL
+        )
+        self.obs_status_label.pack(side="left", fill="x", expand=True)
+        self.obs_connect_button = ctk.CTkButton(
+            row,
+            text="Connect OBS",
+            width=110,
+            font=Theme.FONT_BUTTON_SMALL,
+            command=self.app._toggle_obs_connection,
+            **button_kwargs("secondary"),
+        )
+        self.obs_connect_button.pack(side="right")
+        settings = self.app.obs_settings
+        self._label(self.obs, "Host")
+        self.host_entry = ctk.CTkEntry(
+            self.obs, placeholder_text="localhost", **input_kwargs()
+        )
+        apply_input_style(self.host_entry)
+        self.host_entry.insert(0, str(settings.get("host", "localhost")))
+        self.host_entry.pack(fill="x")
+        self._label(self.obs, "Port")
+        self.port_entry = ctk.CTkEntry(
+            self.obs, placeholder_text="4455", **input_kwargs()
+        )
+        apply_input_style(self.port_entry)
+        self.port_entry.insert(0, str(settings.get("port", 4455)))
+        self.port_entry.pack(fill="x")
+        self._label(self.obs, "Password (leave empty if none)")
+        pw_row = ctk.CTkFrame(self.obs, fg_color="transparent", corner_radius=0)
+        pw_row.pack(fill="x")
+        self.password_entry = ctk.CTkEntry(pw_row, show="•", **input_kwargs())
+        apply_input_style(self.password_entry)
+        self.password_entry.insert(0, str(settings.get("password", "")))
+        self.password_entry.pack(side="left", fill="x", expand=True)
+        self._pw_visible = False
+        self._show_btn = ctk.CTkButton(
+            pw_row,
+            text="Show",
+            width=56,
+            font=Theme.FONT_BUTTON_SMALL,
+            command=self._toggle_pw,
+            **button_kwargs("secondary"),
+        )
+        self._show_btn.pack(side="left", padx=(6, 0))
+        self.auto_var = tk.BooleanVar(value=bool(settings.get("auto_connect", True)))
+        self.auto_connect_checkbox = ctk.CTkCheckBox(
+            self.obs,
+            text="Auto-connect & reconnect",
+            variable=self.auto_var,
+            font=Theme.FONT_SMALL,
+            **checkbox_kwargs(),
+        )
+        apply_focus(self.auto_connect_checkbox)
+        self.auto_connect_checkbox.pack(anchor="w", pady=(10, 0))
+        self._label(self.obs, "Connect/Disconnect uses the last saved OBS settings.")
+        self.refresh_obs_status()
+
+    def show_tab(self, name: str) -> None:
+        if self.app._capturing_key:
+            return
+        self._active_tab = name
+        self.general.pack_forget()
+        self.obs.pack_forget()
+        (self.general if name == "General" else self.obs).pack(fill="both", expand=True)
+        if name == "OBS":
+            self.save_button.pack(side="right")
+        else:
+            self.save_button.pack_forget()
+        sync_tab_buttons(
+            self.tab_buttons,
+            self._active_tab,
+            enabled=not self.app._capturing_key,
+        )
+        self.feedback_label.configure(text="")
+
+    def refresh_general(self) -> None:
+        names = list(self.app.device_choices) or ["System default"]
+        self.device_menu.configure(values=names)
+        selected = next((name for name, index in self.app.device_choices.items()
+                         if index == self.app.selected_device), names[0])
+        self.device_var.set(selected)
+        self.folder_label.configure(text=self.app.output_folder)
+        capturing = self.app._capturing_key
+        apply_button_style(self.hotkey_button, "secondary", enabled=not capturing)
+        self.hotkey_button.configure(
+            text="Press a key or mouse button… (Esc cancels)" if capturing
+            else self.app._hotkey_display(self.app.timestamp_key)
+        )
+        sync_tab_buttons(self.tab_buttons, self._active_tab, enabled=not capturing)
+
+    def refresh_obs_status(self) -> None:
+        text, color, button = self.app._obs_display
+        self.obs_status_label.configure(text=text, text_color=color)
+        kind = "secondary_danger" if button == "Disconnect" else "secondary"
+        apply_button_style(
+            self.obs_connect_button,
+            kind,
+            enabled=button != "Connecting...",
+        )
+        self.obs_connect_button.configure(text=button)
 
     def on_escape(self) -> None:
-        self._close()
-
-    def _close(self) -> None:
-        try:
-            self.app._obs_settings_dialog = None
-        except Exception:
-            pass
-        self.destroy()
+        if self.app._capturing_key:
+            self.app._finish_key_capture(None)
+        else:
+            self.destroy()
 
     def destroy(self) -> None:
-        try:
-            self.app._obs_settings_dialog = None
-        except Exception:
-            pass
+        if self.app._capturing_key:
+            self.app._finish_key_capture(None)
+        if self.app._settings_dialog is self:
+            self.app._settings_dialog = None
         super().destroy()
 
     def _toggle_pw(self) -> None:
@@ -4003,20 +4646,19 @@ class ObsSettingsDialog(OverlayDialog):
         self.password_entry.configure(show="" if self._pw_visible else "•")
         self._show_btn.configure(text="Hide" if self._pw_visible else "Show")
 
-    def _save(self) -> None:
+    def _save_obs(self) -> None:
         host = self.host_entry.get().strip() or "localhost"
-        port_text = self.port_entry.get().strip() or "4455"
         try:
-            port = int(port_text)
+            port = int(self.port_entry.get().strip() or "4455")
             if not 1 <= port <= 65535:
                 raise ValueError()
         except ValueError:
-            self.feedback_label.configure(text="Port must be 1–65535.")
+            self.feedback_label.configure(text="Port must be 1–65535.", text_color=Theme.RED)
             return
-        password = self.password_entry.get()
-        auto = bool(self.auto_var.get())
-        self.destroy()
-        self._on_save({"host": host, "port": port, "password": password, "auto_connect": auto})
+        self.app._apply_obs_settings({"host": host, "port": port,
+                                      "password": self.password_entry.get(),
+                                      "auto_connect": bool(self.auto_var.get())})
+        self.feedback_label.configure(text="OBS settings saved.", text_color=Theme.GREEN)
 
 
 class TimestampEditDialog(OverlayDialog):
@@ -4038,7 +4680,7 @@ class TimestampEditDialog(OverlayDialog):
         self._definitions = list(tag_definitions)
         self._selected_tags: set[str] = {tag.lower() for tag in entry.tags}
 
-        header = ctk.CTkFrame(self.card, fg_color="transparent")
+        header = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         header.pack(fill="x", padx=18, pady=(16, 10))
         ctk.CTkLabel(
             header,
@@ -4057,10 +4699,9 @@ class TimestampEditDialog(OverlayDialog):
             width=118,
             height=22,
             font=Theme.FONT_SMALL,
-            fg_color=Theme.BTN_SURFACE,
-            hover_color=Theme.BLUE_HOVER,
             command=lambda: self.app._open_screenshot(self._entry_id),
             state="normal" if has_screenshot else "disabled",
+            **button_kwargs("secondary", enabled=has_screenshot),
         )
         self.screenshot_button.pack(side="right")
 
@@ -4072,20 +4713,30 @@ class TimestampEditDialog(OverlayDialog):
             anchor="w",
         ).pack(fill="x", padx=18)
         self.label_entry = ctk.CTkEntry(
-            self.card, font=Theme.FONT_BODY, placeholder_text="Optional short note…"
+            self.card,
+            font=Theme.FONT_BODY,
+            placeholder_text="Optional short note…",
+            **input_kwargs(),
         )
+        apply_input_style(self.label_entry)
         if entry.label:
             self.label_entry.insert(0, entry.label)
         self.label_entry.pack(fill="x", padx=18, pady=(4, 6))
         ctk.CTkLabel(self.card, text="Time (HH:MM:SS, MM:SS, or SS)", font=Theme.FONT_SMALL, text_color=Theme.TEXT_DIM, anchor="w").pack(fill="x", padx=18, pady=(4, 0))
-        self.time_entry = ctk.CTkEntry(self.card, font=Theme.FONT_BODY, placeholder_text=format_elapsed_display(entry.elapsed_seconds))
+        self.time_entry = ctk.CTkEntry(
+            self.card,
+            font=Theme.FONT_BODY,
+            placeholder_text=format_elapsed_display(entry.elapsed_seconds),
+            **input_kwargs(),
+        )
+        apply_input_style(self.time_entry)
         self.time_entry.insert(0, format_elapsed_display(entry.elapsed_seconds))
         self.time_entry.pack(fill="x", padx=18, pady=(2, 0))
         self.time_feedback = ctk.CTkLabel(self.card, text="", font=Theme.FONT_SMALL, text_color=Theme.RED, anchor="w")
         self.time_feedback.pack(fill="x", padx=18, pady=(0, 4))
         self.label_entry.focus_set()
 
-        tags_header = ctk.CTkFrame(self.card, fg_color="transparent")
+        tags_header = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         tags_header.pack(fill="x", padx=18)
         ctk.CTkLabel(
             tags_header,
@@ -4101,19 +4752,18 @@ class TimestampEditDialog(OverlayDialog):
                 width=92,
                 height=22,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BTN_SURFACE,
-                hover_color=Theme.BTN_SURFACE_HOVER,
                 command=on_manage_tags,
+                **button_kwargs("secondary"),
             )
             self._new_tag_button.pack(side="right")
         else:
             self._new_tag_button = None
-        self._chips_frame = ctk.CTkFrame(self.card, fg_color="transparent")
+        self._chips_frame = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         self._chips_frame.pack(fill="x", padx=14, pady=(2, 6))
         self._build_chips()
 
         # ── Audio takes ───────────────────────────────────────────────────
-        takes_header = ctk.CTkFrame(self.card, fg_color="transparent")
+        takes_header = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         takes_header.pack(fill="x", padx=18, pady=(2, 0))
         ctk.CTkLabel(
             takes_header,
@@ -4128,12 +4778,11 @@ class TimestampEditDialog(OverlayDialog):
             width=104,
             height=22,
             font=Theme.FONT_SMALL,
-            fg_color=Theme.BTN_SURFACE,
-            hover_color=Theme.BTN_SURFACE_HOVER,
             command=self._toggle_rerecord,
+            **button_kwargs("secondary"),
         )
         self.rerecord_button.pack(side="right")
-        buttons = ctk.CTkFrame(self.card, fg_color="transparent")
+        buttons = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         buttons.pack(side="bottom", fill="x", padx=18, pady=(8, 12))
         buttons.grid_columnconfigure(0, weight=1)
         self.save_button = ctk.CTkButton(
@@ -4141,10 +4790,8 @@ class TimestampEditDialog(OverlayDialog):
             text="Save",
             width=100,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREEN,
-            hover_color=Theme.GREEN_HOVER,
-            text_color="#000000",
             command=self._save,
+            **button_kwargs("primary"),
         )
         self.save_button.grid(row=0, column=1, padx=(8, 0))
         self.cancel_button = ctk.CTkButton(
@@ -4152,14 +4799,15 @@ class TimestampEditDialog(OverlayDialog):
             text="Cancel",
             width=100,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
             command=self._cancel,
+            **button_kwargs("secondary"),
         )
         self.cancel_button.grid(row=0, column=0, sticky="e")
 
         self._takes_frame = ctk.CTkScrollableFrame(
-            self.card, height=110, fg_color="transparent"
+            self.card,
+            height=110,
+            **scrollable_kwargs(fg_color=Theme.BG_WINDOW),
         )
         self._takes_frame.pack(fill="both", expand=True, padx=14, pady=(4, 8))
         self._build_takes_rows()
@@ -4194,13 +4842,31 @@ class TimestampEditDialog(OverlayDialog):
                 text=f"#{name}",
                 height=28,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BTN_SURFACE,
+                corner_radius=Theme.RADIUS_CONTROL,
+                border_width=1,
+                border_color=Theme.DIVIDER,
+                fg_color=Theme.BG_PANEL_RAISED,
                 hover_color=Theme.BTN_SURFACE_HOVER,
                 text_color=Theme.TEXT_BRIGHT,
+                text_color_disabled=Theme.TEXT_DISABLED,
             )
             chip.configure(
                 command=lambda n=name, c=color, b=chip: self._toggle_tag(n, c, b)
             )
+            # User colour is only a 3 px leading marker on a neutral chip.
+            marker = tk.Frame(
+                chip,
+                bg=color,
+                width=3,
+                bd=0,
+                highlightthickness=0,
+                takefocus=0,
+                cursor="hand2",
+            )
+            marker.place(x=2, y=2, relheight=1.0, height=-4, width=3)
+            marker.lift()
+            marker.bind("<Button-1>", lambda _event, b=chip: b.invoke())
+            chip._tag_marker = marker
             chip.grid(
                 row=index // 4, column=index % 4, padx=4, pady=3, sticky="ew"
             )
@@ -4216,16 +4882,28 @@ class TimestampEditDialog(OverlayDialog):
         try:
             entry = self._current_entry()
             has_shot = bool(entry and entry.screenshot_file and entry.kind != "replay")
-            self.screenshot_button.configure(state="normal" if has_shot else "disabled")
+            apply_button_style(self.screenshot_button, "secondary", enabled=has_shot)
         except (tk.TclError, AttributeError):
             pass
 
     def _apply_chip_state(self, chip: ctk.CTkButton, name: str, color: str) -> None:
         selected = name.lower() in self._selected_tags
         if selected:
-            chip.configure(fg_color=color, hover_color=color)
+            chip.configure(
+                fg_color=Theme.ACCENT_TINT,
+                hover_color=Theme.BTN_SURFACE_HOVER,
+                border_color=Theme.ACCENT,
+                border_width=2,
+                text_color=Theme.TEXT_BRIGHT,
+            )
         else:
-            chip.configure(fg_color=Theme.BTN_SURFACE, hover_color=Theme.BTN_SURFACE_HOVER)
+            chip.configure(
+                fg_color=Theme.BG_PANEL_RAISED,
+                hover_color=Theme.BTN_SURFACE_HOVER,
+                border_color=Theme.DIVIDER,
+                border_width=1,
+                text_color=Theme.TEXT_BRIGHT,
+            )
 
     def _toggle_tag(self, name: str, color: str, chip: ctk.CTkButton) -> None:
         key = name.lower()
@@ -4294,19 +4972,30 @@ class TimestampEditDialog(OverlayDialog):
             relative = str(take.get("file") or "")
             duration = take.get("duration_seconds")
             row = ctk.CTkFrame(
-                self._takes_frame, fg_color=Theme.BTN_SURFACE, corner_radius=6
+                self._takes_frame,
+                fg_color=Theme.BG_PANEL_RAISED,
+                corner_radius=Theme.RADIUS_PANEL,
+                border_width=1,
+                border_color=Theme.DIVIDER,
             )
             row.pack(fill="x", padx=2, pady=3)
             is_active = relative == active_file
-            marker = "● " if is_active else ""
             ctk.CTkLabel(
                 row,
-                text=f"{marker}Take {index + 1}",
+                text="■" if is_active else "",
                 font=Theme.FONT_SMALL,
-                text_color=Theme.GREEN if is_active else Theme.TEXT_BRIGHT,
-                width=78,
+                text_color=Theme.GREEN,
+                width=10,
                 anchor="w",
             ).pack(side="left", padx=(8, 0))
+            ctk.CTkLabel(
+                row,
+                text=f"Take {index + 1}",
+                font=Theme.FONT_SMALL,
+                text_color=Theme.TEXT_BRIGHT,
+                width=68,
+                anchor="w",
+            ).pack(side="left")
             length = f"{duration:.1f}s" if duration else "—"
             ctk.CTkLabel(
                 row,
@@ -4316,7 +5005,7 @@ class TimestampEditDialog(OverlayDialog):
                 width=46,
                 anchor="w",
             ).pack(side="left")
-            actions = ctk.CTkFrame(row, fg_color="transparent")
+            actions = ctk.CTkFrame(row, fg_color="transparent", corner_radius=0)
             actions.pack(side="right", padx=6)
             play_icon = "▶"
             if playing_path and output_dir:
@@ -4332,11 +5021,10 @@ class TimestampEditDialog(OverlayDialog):
                 width=32,
                 height=22,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BTN_SURFACE,
-                hover_color=Theme.BTN_SURFACE_HOVER,
                 command=lambda i=index: self.app._toggle_take_playback(
                     self._entry_id, i, self.refresh_takes
                 ),
+                **button_kwargs("secondary"),
             ).pack(side="left", padx=2)
             if not is_active:
                 ctk.CTkButton(
@@ -4345,26 +5033,24 @@ class TimestampEditDialog(OverlayDialog):
                     width=52,
                     height=22,
                     font=Theme.FONT_SMALL,
-                    fg_color=Theme.BTN_SURFACE,
-                    hover_color=Theme.BTN_SURFACE_HOVER,
-                    text_color=Theme.TEXT_BRIGHT,
                     command=lambda i=index: self.app._dialog_set_active_take(
                         self._entry_id, i, self
                     ),
+                    **button_kwargs("secondary"),
                 ).pack(side="left", padx=2)
-            ctk.CTkButton(
+            delete_button = ctk.CTkButton(
                 actions,
                 text="🗑",
                 width=32,
                 height=22,
                 font=Theme.FONT_SMALL,
-                fg_color=Theme.BTN_SURFACE,
-                hover_color=Theme.RED_HOVER,
-                text_color=Theme.TEXT_BRIGHT,
                 command=lambda i=index: self.app._dialog_delete_take(
                     self._entry_id, i, self
                 ),
-            ).pack(side="left", padx=(2, 0))
+                **button_kwargs("destructive"),
+            )
+            attach_hover_text_color(delete_button, Theme.RED, Theme.ON_ACCENT)
+            delete_button.pack(side="left", padx=(2, 0))
 
     def refresh_takes(self, _entry=None) -> None:
         """Rebuild the take rows after a record/delete/switch."""
@@ -4384,37 +5070,31 @@ class TimestampEditDialog(OverlayDialog):
 
     def _set_form_locked(self, locked: bool) -> None:
         state = "disabled" if locked else "normal"
-        for widget in (
-            self.label_entry,
-            self.time_entry,
-            self.save_button,
-            self.cancel_button,
-            self._new_tag_button,
-        ):
-            if widget is None:
-                continue
+        for widget in (self.label_entry, self.time_entry):
             try:
                 widget.configure(state=state)
             except tk.TclError:
                 pass
+        apply_button_style(self.save_button, "primary", enabled=not locked)
+        apply_button_style(self.cancel_button, "secondary", enabled=not locked)
+        if self._new_tag_button is not None:
+            apply_button_style(
+                self._new_tag_button, "secondary", enabled=not locked
+            )
         for chip in self._chips_frame.winfo_children():
             try:
                 chip.configure(state=state)
             except tk.TclError:
                 pass
         try:
-            if locked:
-                self.rerecord_button.configure(
-                    text="■ Stop",
-                    fg_color=Theme.RED,
-                    hover_color=Theme.RED_HOVER,
-                )
-            else:
-                self.rerecord_button.configure(
-                    text="🎙 Re-record",
-                    fg_color=Theme.BTN_SURFACE,
-                    hover_color=Theme.BTN_SURFACE_HOVER,
-                )
+            apply_button_style(
+                self.rerecord_button,
+                "destructive" if locked else "secondary",
+                enabled=True,
+            )
+            self.rerecord_button.configure(
+                text="■ Stop" if locked else "🎙 Re-record"
+            )
         except tk.TclError:
             pass
 
@@ -4465,12 +5145,16 @@ class ManualTimestampDialog(OverlayDialog):
             anchor="w",
         ).pack(fill="x", padx=18)
         self.time_entry = ctk.CTkEntry(
-            self.card, font=Theme.FONT_BODY, placeholder_text="00:00:00"
+            self.card,
+            font=Theme.FONT_BODY,
+            placeholder_text="00:00:00",
+            **input_kwargs(),
         )
+        apply_input_style(self.time_entry)
         self.time_entry.pack(fill="x", padx=18, pady=(8, 12))
         self.time_entry.focus_set()
 
-        buttons = ctk.CTkFrame(self.card, fg_color="transparent")
+        buttons = ctk.CTkFrame(self.card, fg_color="transparent", corner_radius=0)
         buttons.pack(fill="x", padx=18, pady=(0, 16))
         buttons.grid_columnconfigure(0, weight=1)
         ctk.CTkButton(
@@ -4478,18 +5162,16 @@ class ManualTimestampDialog(OverlayDialog):
             text="Create",
             width=100,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.CRIMSON,
-            hover_color=Theme.CRIMSON_HOVER,
             command=self._create,
+            **button_kwargs("primary"),
         ).grid(row=0, column=1, padx=(8, 0))
         ctk.CTkButton(
             buttons,
             text="Cancel",
             width=100,
             font=Theme.FONT_BUTTON,
-            fg_color=Theme.GREY,
-            hover_color=Theme.GREY_HOVER,
             command=self.destroy,
+            **button_kwargs("secondary"),
         ).grid(row=0, column=0, sticky="e")
 
         self.after(60, self._focus)

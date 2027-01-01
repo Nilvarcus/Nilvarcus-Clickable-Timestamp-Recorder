@@ -6,12 +6,13 @@ A Windows-first desktop app that connects to OBS, starts its timer with OBS reco
 
 ## Features
 
-- OBS WebSocket auto-connect with recording sync + ⚙ in-app connection editor (host/port/password)
+- Unified ⚙ Settings: General microphone, output folder and hotkey; OBS connection settings and controls
 - ▶/■ Built-in timer (works without OBS) + ⏸ Pause for manual sessions (same-segment resume)
 - Clickable timestamp workflow: pending → recording → playback
 - ⏩ Watch-from-here: open a timestamp's OBS footage at that moment — auto-detects mpv/VLC (or set one in `keybinds.json`); without one, the default player opens while the offset is copied to the clipboard
 - Per-recording segment groups with restarting numbering
 - 📼 button per segment to open its main OBS recording
+- Moved-video relink: clicking a video whose file is gone opens a file picker, saves the new location, and repairs the rest of the moved folder in the same pick
 - Microphone WAV recording and playback, with re-recordable takes per timestamp
 - Live mic level meter with silence detection (auto-stop & retry on completely silent takes — pauses during speech never delete recorded audio)
 - Per-timestamp 720p screenshots
@@ -40,16 +41,13 @@ After choosing an output folder and project name:
         └── R01-002_00-18-05.jpg
 ```
 
-Completed recordings are linked from the Markdown file, which groups timestamps under one section per OBS recording. Each timestamp that captured a screenshot embeds it directly below its entry:
+Completed recordings are linked from the Markdown file, which groups timestamps under one section per OBS recording — the section header is the recording's video file name. Each timestamp that captured a screenshot embeds it directly below its entry:
 
 ```markdown
-### [21-08][14-55-19]
-
-- Footage: [[21-08][14-55-19].mp4](file:///E:/Videos/%5B21-08%5D%5B14-55-19%5D.mp4)
+### [21-08][14-55-19].mp4
 
 - 001 [00:12:34](R01-001_00-12-34_2.wav) — completed, 3.8s — "Good take" #kill #bug
   - ![[R01-001_00-12-34.jpg]]
-  - Footage: [[21-08][14-55-19].mp4](file:///E:/Videos/%5B21-08%5D%5B14-55-19%5D.mp4#t=754)
   - Take 1: [R01-001_00-12-34.wav](R01-001_00-12-34.wav) (4.2s)
 - 002 00:18:05 — pending
   - ![[R01-002_00-18-05.jpg]]
@@ -69,9 +67,9 @@ Install dependencies:
 python -m pip install customtkinter pynput obsws-python sounddevice mss pillow send2trash
 ```
 
-Enable OBS WebSocket from **Tools → WebSocket Server Settings**. The default connection is `localhost:4455`; click ⚙ in the header to edit host, port, password, and auto-connect (saved to `keybinds.json`), or hand-edit the file.
+Enable OBS WebSocket from **Tools → WebSocket Server Settings**. The default connection is `localhost:4455`; open header **⚙ Settings → OBS** to edit and save host, port, password, and auto-connect, or hand-edit `keybinds.json`.
 
-Connecting is automatic: while OBS is closed the header shows amber `● Waiting for OBS…` and the app retries every few seconds; once OBS starts it connects on its own, and if OBS exits mid-session it reconnects when OBS comes back. Clicking **Disconnect** pauses auto-connect until you click **Connect OBS** again. A wrong password now shows a red `● OBS auth failed` header and a status-bar hint instead of hiding behind the amber dot.
+Connecting is automatic: while OBS is closed the header shows amber `● Waiting for OBS…` and the app retries every few seconds; once OBS starts it connects on its own, and if OBS exits mid-session it reconnects when OBS comes back. In **Settings → OBS**, clicking **Disconnect** pauses auto-connect until you connect again. A wrong password now shows a red `● OBS auth failed` header and a status-bar hint instead of hiding behind the amber dot.
 
 ## Run from source
 
@@ -89,10 +87,10 @@ The executable is created at `dist/timestamp_gui_lite.exe`. The spec bundles the
 
 ## Workflow
 
-1. Choose an output folder.
+1. Open **⚙ Settings → General** and choose an output folder.
 2. Enter a project name and click **Set project**.
-3. Select a microphone. If **System default** does not work, choose the explicit input device shown with its index/backend.
-4. Change the timestamp hotkey if desired — click it, then press a key or Mouse 4/5 (Esc cancels).
+3. In **Settings → General**, select a microphone. If **System default** does not work, choose the explicit input device shown with its index/backend.
+4. In **Settings → General**, change the timestamp hotkey if desired — click it, then press a key or Mouse 4/5 (Esc cancels). General changes save immediately.
 5. Start recording in OBS — the app connects and follows automatically (the main recording and an Aitum Vertical recording both work; overlapping ones share one timer session) — or click **▶ Start timer** to run a session without OBS.
 6. Press the timestamp hotkey or click **New timestamp**, or click **＋ Manual** to create one from a typed time. Each new timestamp also saves a small JPEG snapshot of your main monitor into the project's `Screenshots` folder.
 7. Click a pending timestamp to start microphone recording; a 🎤 level bar beside the status bar shows the input level, and if the mic picks up nothing at all the silent take is discarded and the row becomes recordable again.
@@ -103,6 +101,8 @@ The executable is created at `dist/timestamp_gui_lite.exe`. The spec bundles the
 12. Use the **📼** button next to a recording's section header to watch that segment's full OBS video; segments recorded without OBS stay greyed out.
 13. Press **⏩** on a timestamp row to open its segment video **at that moment's offset** (mpv/VLC are found automatically, or set `playback_settings.player_path` in `keybinds.json`; with no seek-capable player the default player opens from the start and the offset time is copied to the clipboard). The Markdown log links each timestamp's moment with the same offset (`#t=` fragment).
 14. Filter with 🔍 above the list (label, tag, ref, or time substring) and edit times directly in the ✎ dialog; recent projects can be renamed via ✎ in the popup (beside 🗑). While the manual ▶ timer runs, ⏸ Pause freezes the clock and timestamp times for the same segment until ▶ Resume (disabled while OBS records). Each `session.json` save also keeps a one-generation `session.backup.json`.
+
+The header retains recording/clock and OBS status, **Tags**, and **Settings**. The main toolbar uses two rows and retains manual timestamp and pause controls.
 
 Creating new timestamps requires a running timer — either an active OBS recording or the in-app **▶ Start timer** button. When no timer runs, existing timestamps stay fully usable: pending notes can still record audio and saved notes play back; only creating new entries waits for the next timer start.
 

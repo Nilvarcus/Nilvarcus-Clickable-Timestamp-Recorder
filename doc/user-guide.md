@@ -20,12 +20,14 @@ Or launch the latest packaged build at `dist/timestamp_gui_lite.exe`.
 
 ## First project
 
-1. Choose an output folder.
+1. Open **⚙ Settings → General** and choose an output folder.
 2. Enter a project name and click **Set project**.
-3. Select a microphone. Use **Refresh** to rescan devices.
-4. Click the current **Timestamp hotkey** and press a replacement key if desired.
-5. Connect OBS. Connecting is automatic: while OBS is closed the header shows amber `● Waiting for OBS…` and the app retries every few seconds, so this step is just "have OBS running" — and if OBS restarts later, the app follows on its own.
+3. In **Settings → General**, select a microphone. Use **Refresh** to rescan devices.
+4. In the same tab, click the current **Timestamp hotkey** and press a replacement key if desired. General changes save immediately.
+5. Connect OBS. Connecting is automatic: while OBS is closed the header shows amber `● Waiting for OBS…` and the app retries every few seconds, so this step is just "have OBS running" — and if OBS restarts later, the app follows on its own. Use **Settings → OBS** to save connection edits, see status, or connect and disconnect manually.
 6. Start the main OBS recording.
+
+The header retains recording/clock and OBS status, **Tags**, and **Settings**. The main toolbar uses two rows, retaining manual timestamp and pause controls.
 
 The timer starts automatically when OBS starts recording. The **New timestamp** button and configured hotkey become available. To work without OBS, click **▶ Start timer** instead — see [Timer without OBS](#timer-without-obs).
 
@@ -92,6 +94,16 @@ VLC is launched with `--no-one-instance` so the seek always applies — the seek
 
 Timestamps in segments the app joined mid-recording (OBS was already rolling when the app connected) are approximate: the app cannot know exactly when OBS's video began, so late-joined entries may sit a little early in the footage. Segments started by an OBS event are exact; when an OBS recording joins an already-running manual timer, the app notes where the video began and offsets stay exact.
 
+### Moved your videos? Click the dead link once
+
+OBS paths are absolute, so moving or renaming a recording folder breaks them. Instead of just reporting the failure, every video opener repairs itself:
+
+- Clicking **📼** (segment video), **⏩** (watch-from-here) or **🎬** (replay clip) when the file is gone turns the status amber (`Recording video not found: … — choose its new location.`) and opens the OS file picker with the missing file's name prefilled. It starts in the video's old folder when that still exists, otherwise in the folder you picked last this session, otherwise the project folder.
+- Pick the file and it opens right away — and the choice is **remembered**: the path is saved to `session.json`, and the regenerated Markdown log names that segment with the video's file name. There is no separate relink button or setting.
+- **One pick repairs the whole moved folder.** Any other segment or replay in this project whose file name exists next to the file you picked is relinked at the same time, and the status bar says how many were repaired (plus how many are still missing, if any). Matching is by exact file name in that one folder — non-recursive, case-insensitive. If two missing videos share a file name the app skips both rather than guess; click either one and pick its file to relink it directly.
+- Cancelling the picker leaves everything untouched and restores the plain red "not found" message. Paths that still work are never modified, and segments the app never had a path for stay greyed out as before.
+- Screenshots are stored inside the project folder (project-relative) and are not part of relinking; a missing **📷** JPEG still only reports the error.
+
 ## Retakes: multiple takes per timestamp
 
 A saved note is never final. Every timestamp can hold several **takes**; the newest one is active, and earlier ones stay on disk:
@@ -108,7 +120,7 @@ If OBS has its replay buffer enabled, every time you save a replay (OBS default 
 
 - Treat it like any timestamp: click to record a microphone note, click again to stop, then click to play.
 - The row shows its audio state at a glance: an **amber** dot and `· no audio — click to record` while it has no saved take, **red** while recording or after a failed take, and **green** with `· audio N.Ns` once a take exists (blue with a ■ stop suffix while playing).
-- The **🎬** button on the row opens the replay video in your default video player; if the file was moved or deleted, the status bar shows an error.
+- The **🎬** button on the row opens the replay video in your default video player; if the file was moved, the same file picker as 📼/⏩ appears so you can point it at the clip's new location (see *Moved your videos?* above).
 - Completed replays also carry the 🎙 quick-take button for recording another take without opening the edit dialog.
 - The **Missing audio** checkbox next to the 🔍 filter box shows only replay entries without a saved take (pending or failed) — handy for finding which of a burst of clips still need a note. A replay you are currently recording is hidden until the take finishes; combine it with the text filter freely. It resets when you switch projects.
 - Use **✎** to add a label and tags, and **✕** to delete the entry (its microphone-note WAV is deleted with it, while the replay video is never touched).
@@ -116,7 +128,7 @@ If OBS has its replay buffer enabled, every time you save a replay (OBS default 
 - Saving the same replay twice never creates two entries.
 - Replays are detected from the moment OBS connects; earlier saves are not backfilled.
 
-The Markdown log shows each replay with its name and a `Footage:` link straight to the video file.
+The Markdown log names each replay's clip in the entry itself (`🎬 Replay: <clip name>`); it writes no video links, so the clip name is the log's only reference to the file.
 
 ## Label, tag, delete, and manual timestamps
 

@@ -77,7 +77,7 @@ def main():
     md_files = [f for f in os.listdir(session.output_dir) if f.endswith(".md")]
     if md_files:
         markdown = open(os.path.join(session.output_dir, md_files[0]), encoding="utf-8").read()
-        replay_lines = [ln for ln in markdown.splitlines() if "Replay:" in ln or "Footage:" in ln]
+        replay_lines = [ln for ln in markdown.splitlines() if "Replay:" in ln]
         print("--- markdown lines ---")
         for line in replay_lines:
             print(f"  {line}")
